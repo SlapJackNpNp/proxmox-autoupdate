@@ -3,6 +3,9 @@ set -uo pipefail
 
 CONFIG_FILE="/opt/proxmox-autoupdate/config.env"
 EXCLUDED_CTIDS=""
+CREATE_VZDUMP="false"
+BACKUP_STORAGE_ID=""
+BACKUP_PRUNE_RULE=""
 CREATE_SNAPSHOTS="true"
 MAX_SNAPSHOTS="3"
 CLEANUP_CACHES="true"
@@ -22,19 +25,38 @@ is_excluded() {
     return 1
 }
 
-has_external_backup_storage() {
-    pvesm status --content backup 2>/dev/null | awk 'NR>1 && $3=="active" && ($2=="pbs" || $2=="nfs" || $2=="cifs" || $2=="glusterfs") {found=1} END {exit !found}'
+run_pre_update_backup_or_snapshot() {
+    local ctid="$1"
+    CREATED_SNAP=""
+
+    if [[ "${CREATE_VZDUMP}" == "true" && -n "${BACKUP_STORAGE_ID}" ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Creating vzdump backup on '${BACKUP_STORAGE_ID}'..."
+        local prune_args=()
+        if [[ -n "${BACKUP_PRUNE_RULE}" ]]; then
+            prune_args=(--prune-backups "${BACKUP_PRUNE_RULE}")
+        fi
+        if vzdump "${ctid}" --storage "${BACKUP_STORAGE_ID}" --mode snapshot --compress zstd --notes-template "pre-autoupdate ({{guestname}})" "${prune_args[@]}" >/dev/null 2>&1; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] vzdump backup completed on '${BACKUP_STORAGE_ID}'."
+            return 0
+        else
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] WARNING: vzdump backup failed – aborting update for this container for safety."
+            return 1
+        fi
+    fi
+
+    if [[ "${CREATE_SNAPSHOTS}" == "true" ]]; then
+        local snap_name="pre-autoupdate-$(date '+%Y%m%d-%H%M%S')"
+        if pct snapshot "${ctid}" "${snap_name}" --description "Auto-snapshot before proxmox-autoupdate" >/dev/null 2>&1; then
+            CREATED_SNAP="${snap_name}"
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Temporary local snapshot '${snap_name}' created."
+        else
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Storage does not support snapshots – continuing without snapshot."
+        fi
+    fi
+    return 0
 }
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] --- Starting Silent LXC Container OS Updates ---"
-
-EXTERNAL_BACKUP_AVAILABLE="false"
-if has_external_backup_storage; then
-    EXTERNAL_BACKUP_AVAILABLE="true"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] External backup storage detected – retaining up to ${MAX_SNAPSHOTS} snapshots per LXC."
-else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] No external backup storage detected – temporary snapshots will be deleted after successful updates."
-fi
 
 CTIDS=$(pct list | awk 'NR>1 {print $1}')
 
@@ -51,17 +73,11 @@ for ctid in ${CTIDS}; do
     fi
 
     hostname=$(pct config "${ctid}" | awk '/^hostname:/ {print $2}')
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid} - ${hostname:-unknown}] Starting OS update..."
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid} - ${hostname:-unknown}] Preparing update..."
 
-    created_snap=""
-    if [[ "${CREATE_SNAPSHOTS}" == "true" ]]; then
-        snap_name="pre-autoupdate-$(date '+%Y%m%d-%H%M%S')"
-        if pct snapshot "${ctid}" "${snap_name}" --description "Auto-snapshot before proxmox-autoupdate" >/dev/null 2>&1; then
-            created_snap="${snap_name}"
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Snapshot '${snap_name}' created."
-        else
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Storage does not support snapshots – continuing without snapshot."
-        fi
+    CREATED_SNAP=""
+    if ! run_pre_update_backup_or_snapshot "${ctid}"; then
+        continue
     fi
 
     if ! pct exec "${ctid}" -- /bin/sh -c '
@@ -112,26 +128,12 @@ for ctid in ${CTIDS}; do
             journalctl --vacuum-time=7d >/dev/null 2>&1 || true
         fi
     '; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] WARNING: OS update returned a non-zero exit code (keeping snapshot '${created_snap:-none}' for rollback)."
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] WARNING: OS update returned a non-zero exit code (keeping snapshot '${CREATED_SNAP:-none}' for rollback)."
     else
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] OS update completed."
-        if [[ -n "${created_snap}" ]]; then
-            if [[ "${EXTERNAL_BACKUP_AVAILABLE}" == "true" ]]; then
-                if [[ "${MAX_SNAPSHOTS}" =~ ^[1-9][0-9]*$ ]]; then
-                    mapfile -t snaps < <(pct listsnapshot "${ctid}" 2>/dev/null | grep -oE 'pre-autoupdate-[0-9]{8}-[0-9]{6}' | sort)
-                    count=${#snaps[@]}
-                    if [[ ${count} -gt ${MAX_SNAPSHOTS} ]]; then
-                        remove_count=$((count - MAX_SNAPSHOTS))
-                        for ((i = 0; i < remove_count; i++)); do
-                            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Removing old snapshot '${snaps[$i]}' (keeping max ${MAX_SNAPSHOTS})."
-                            pct delsnapshot "${ctid}" "${snaps[$i]}" >/dev/null 2>&1 || true
-                        done
-                    fi
-                fi
-            else
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Removing local snapshot '${created_snap}' (no external backup storage configured)."
-                pct delsnapshot "${ctid}" "${created_snap}" >/dev/null 2>&1 || true
-            fi
+        if [[ -n "${CREATED_SNAP}" ]]; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] Removing temporary local snapshot '${CREATED_SNAP}'."
+            pct delsnapshot "${ctid}" "${CREATED_SNAP}" >/dev/null 2>&1 || true
         fi
     fi
 done

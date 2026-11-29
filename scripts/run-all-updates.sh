@@ -1,40 +1,27 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -uo pipefail
 
 INSTALL_DIR="/opt/proxmox-autoupdate"
-LOCK_FILE="/var/run/proxmox-autoupdate.lock"
+LOG_FILE="/var/log/proxmox-autoupdate.log"
 
-exec 200>"$LOCK_FILE"
-flock -n 200 || { echo "Ein Update-Prozess läuft bereits. Breche ab."; exit 1; }
-
-if [[ -f "$INSTALL_DIR/config.env" ]]; then
+if [[ -f "${INSTALL_DIR}/config.env" ]]; then
+    set -a
     # shellcheck disable=SC1091
-    source "$INSTALL_DIR/config.env"
+    source "${INSTALL_DIR}/config.env" 2>/dev/null || true
+    set +a
 fi
 
-export EXCLUDED_CTIDS="${EXCLUDED_CTIDS:-}"
-export EXCLUDED_VMIDS="${EXCLUDED_VMIDS:-}"
+{
+    echo "====================================================================="
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte vollständigen Proxmox Auto-Update-Durchlauf"
+    echo "====================================================================="
 
-echo "================================================================="
-echo "Starte automatischen Proxmox Wartungslauf: $(date '+%Y-%m-%d %H:%M:%S')"
-echo "================================================================="
+    "${INSTALL_DIR}/update-host.sh"
+    "${INSTALL_DIR}/update-lxcs.sh"
+    "${INSTALL_DIR}/update-apps.sh"
+    "${INSTALL_DIR}/update-vms.sh"
 
-if [[ "${UPDATE_HOST:-true}" == "true" ]]; then
-    "$INSTALL_DIR/update-host.sh"
-fi
-
-if [[ "${UPDATE_LXC_OS:-true}" == "true" ]]; then
-    "$INSTALL_DIR/update-lxcs.sh"
-fi
-
-if [[ "${UPDATE_LXC_APPS:-true}" == "true" ]]; then
-    "$INSTALL_DIR/update-apps.sh"
-fi
-
-if [[ "${UPDATE_VMS:-true}" == "true" ]]; then
-    "$INSTALL_DIR/update-vms.sh"
-fi
-
-echo "================================================================="
-echo "Wartungslauf beendet: $(date '+%Y-%m-%d %H:%M:%S')"
-echo "================================================================="
+    echo "====================================================================="
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Gesamter Durchlauf erfolgreich beendet"
+    echo "====================================================================="
+} 2>&1 | tee -a "${LOG_FILE}"

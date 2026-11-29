@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main"
+SCRIPT_VERSION="v2.5.0"
+REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
+REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
 CONFIG_FILE="${INSTALL_DIR}/config.env"
 CRON_FILE="/etc/cron.d/proxmox-autoupdate"
@@ -21,14 +23,21 @@ CROSS="${RD}✖️${CL}"
 INFO="${BL}ℹ️${CL}"
 WARN="${YW}⚠️${CL}"
 
-msg_info() { echo -e " ${INFO}${BL}$1...${CL}"; }
-msg_ok()   { echo -e " ${CM}${GN}$1${CL}"; }
-msg_warn() { echo -e " ${WARN}${YW}$1${CL}"; }
-msg_err()  { echo -e " ${CROSS}${RD}$1${CL}"; }
+msg_info() { echo -e " ${INFO} ${BL}$1...${CL}"; }
+msg_ok()   { echo -e " ${CM} ${GN}$1${CL}"; }
+msg_warn() { echo -e " ${WARN} ${YW}$1${CL}"; }
+msg_err()  { echo -e " ${CROSS} ${RD}$1${CL}"; }
+
+# Fetch latest short commit SHA from GitHub API for immediate version verification
+REMOTE_COMMIT=$(curl -fsSL --connect-timeout 3 --max-time 5 \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${REPO_SLUG}/commits/main" 2>/dev/null \
+    | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{7\}\).*/\1/p' | head -n 1 || true)
+VERSION_TAG="${SCRIPT_VERSION}${REMOTE_COMMIT:+ | Commit: ${REMOTE_COMMIT}}"
 
 is_valid_email() {
     local email="$1"
-    if [[ "$email" =~ ^[A-Za-z0-9._\%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+    if [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
         return 0
     fi
     return 1
@@ -144,12 +153,93 @@ detect_lxc_apps() {
     ' 2>/dev/null || true
 }
 
+audit_existing_cronjobs() {
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   🕒 Audit of Existing Custom Cronjobs on this Server${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+    local found_any=0
+
+    # 1. Check root user crontab
+    local root_cron_lines
+    root_cron_lines=$(crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true)
+    if [[ -n "${root_cron_lines}" ]]; then
+        found_any=1
+        echo -e " ${WARN} Active entries found in ${BOLD}root user crontab${CL}:"
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            echo -e "    ${YW}→ ${line}${CL}"
+            read -rp "      Keep this crontab entry? [Y/N, default: Y]: " KEEP_LINE
+            if [[ "${KEEP_LINE:-Y}" =~ ^[Nn]$ ]]; then
+                (crontab -l 2>/dev/null | grep -vxF "$line" || true) | crontab -
+                msg_ok "Removed entry from root crontab"
+            else
+                msg_info "Kept entry in root crontab"
+            fi
+        done <<< "${root_cron_lines}"
+    fi
+
+    # 2. Check custom files in /etc/cron.d/
+    for f in /etc/cron.d/*; do
+        [[ -f "$f" ]] || continue
+        local bname
+        bname=$(basename "$f")
+        case "$bname" in
+            proxmox-autoupdate|e2scrub_all|zfsutils-linux|pve*|sysstat|mdadm|certbot|.placeholder)
+                continue
+                ;;
+        esac
+        found_any=1
+        echo ""
+        echo -e " ${WARN} Custom cron file found: ${BOLD}${f}${CL}"
+        grep -vE '^[[:space:]]*(#|$)' "$f" | sed 's/^/    /' || true
+        read -rp "    Keep this cron file (${bname})? [Y/N, default: Y]: " KEEP_CROND
+        if [[ "${KEEP_CROND:-Y}" =~ ^[Nn]$ ]]; then
+            rm -f "$f"
+            msg_ok "Deleted ${f}"
+        else
+            msg_info "Kept ${f}"
+        fi
+    done
+
+    # 3. Check custom scripts in /etc/cron.{hourly,daily,weekly,monthly}/
+    for dir in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly; do
+        [[ -d "$dir" ]] || continue
+        for f in "$dir"/*; do
+            [[ -f "$f" ]] || continue
+            local bname
+            bname=$(basename "$f")
+            case "$bname" in
+                .placeholder|apt-compat|bsdmainutils|dpkg|logrotate|man-db|passwd|pve*|zfs*|mlocate|plocate|sysstat|mdadm|popularity-contest)
+                    continue
+                    ;;
+            esac
+            found_any=1
+            echo ""
+            echo -e " ${WARN} Custom cron script found: ${BOLD}${f}${CL}"
+            read -rp "    Keep this cron script (${bname})? [Y/N, default: Y]: " KEEP_SCRIPT
+            if [[ "${KEEP_SCRIPT:-Y}" =~ ^[Nn]$ ]]; then
+                rm -f "$f"
+                msg_ok "Deleted ${f}"
+            else
+                msg_info "Kept ${f}"
+            fi
+        done
+    done
+
+    if [[ $found_any -eq 0 ]]; then
+        msg_ok "No old custom cronjobs found on this server."
+    fi
+}
+
 header() {
     if command -v clear >/dev/null 2>&1; then
         clear
     fi
     echo -e "${BL}=====================================================================${CL}"
     echo -e "${BOLD}   🚀 Proxmox VE Auto-Update Suite – Interactive Installer${CL}"
+    echo -e "   ${GN}Version: ${VERSION_TAG}${CL}"
     echo -e "${BL}=====================================================================${CL}"
     echo ""
 }
@@ -251,6 +341,7 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   📋 Existing Valid Configuration Detected (${CONFIG_FILE})${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
+    printf " • %-24s : %s\n" "Installer Version" "${VERSION_TAG}"
     printf " • %-24s : %s\n" "Server Name" "${SERVER_NAME}"
     printf " • %-24s : %s\n" "Self-Update Scripts" "${SELF_UPDATE}"
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
@@ -866,7 +957,7 @@ EOF
     msg_info "Writing configuration to ${CONFIG_FILE}"
     cat <<EOF > "${CONFIG_FILE}"
 # Proxmox Auto-Update Configuration
-# Generated on $(date '+%Y-%m-%d %H:%M:%S')
+# Generated by installer ${VERSION_TAG} on $(date '+%Y-%m-%d %H:%M:%S')
 
 # Friendly server identifier included in logs and email alerts
 SERVER_NAME="${SERVER_NAME}"
@@ -930,12 +1021,15 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Ensure Cronjob is configured
+# 4. Audit Existing Cronjobs & Configure Proxmox Auto-Update Cronjob
 # ---------------------------------------------------------------------------
+audit_existing_cronjobs
+
+echo ""
 if [[ "${USE_EXISTING_CONFIG}" == "true" && -f "${CRON_FILE}" ]]; then
     msg_ok "Existing weekly cronjob preserved (${CRON_FILE})"
 else
-    read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/N, default: Y]: " ENABLE_CRON
+    read -rp "Enable automatic Proxmox Auto-Update cronjob (every Sunday at 03:00 AM)? [Y/N, default: Y]: " ENABLE_CRON
     if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
         cat <<EOF > "${CRON_FILE}"
 SHELL=/bin/bash
@@ -954,6 +1048,7 @@ echo ""
 echo -e "${BL}=====================================================================${CL}"
 echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}"
 echo -e "${BL}=====================================================================${CL}"
+echo -e " • Installer Version : ${BOLD}${VERSION_TAG}${CL}"
 echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
 echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"

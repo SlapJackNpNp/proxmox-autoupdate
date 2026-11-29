@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261129_3"
+SCRIPT_VERSION="261129_4"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -521,7 +521,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     SERVER_NAME="${INPUT_SERVER_NAME:-${DEFAULT_SERVER_NAME}}"
     msg_ok "Server name set to: ${SERVER_NAME}"
 
-    # -----------------------------------------------------------------------
+   # -----------------------------------------------------------------------
     # 3b. LXC Discovery & Selection
     # -----------------------------------------------------------------------
     echo ""
@@ -531,8 +531,13 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
 
     CTIDS=$(pct list 2>/dev/null | awk 'NR>1 {print $1}')
     if [[ -z "${CTIDS}" ]]; then
-        msg_warn "No LXC containers found."
+        msg_warn "No LXC containers found – skipping LXC exclusion prompt and disabling LXC OS & app updates."
+        EXCLUDED_CTIDS=""
+        UPDATE_LXC_OS="false"
+        UPDATE_LXC_APPS="false"
     else
+        UPDATE_LXC_OS="${UPDATE_LXC_OS:-true}"
+        UPDATE_LXC_APPS="${UPDATE_LXC_APPS:-true}"
         printf " %-6s | %-10s | %-22s | %-25s\n" "CTID" "Status" "Hostname" "Detected Services/Apps"
         echo "--------+------------+------------------------+--------------------------"
         for ctid in ${CTIDS}; do
@@ -547,24 +552,24 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             fi
             printf " %-6s | %-10s | %-22s | %-25s\n" "$ctid" "$status" "${hostname:-unknown}" "$apps"
         done
-    fi
 
-    echo ""
-    DEFAULT_EXCL_CTIDS="${EXCLUDED_CTIDS:-}"
-    read -rp "Which LXC CTIDs should be EXCLUDED from auto-updates? [${DEFAULT_EXCL_CTIDS:-none}] ('none' = clear): " INPUT_EXCL_CTIDS
-    if [[ "${INPUT_EXCL_CTIDS}" == "none" ]]; then
-        EXCLUDED_CTIDS=""
-    elif [[ -n "${INPUT_EXCL_CTIDS}" ]]; then
-        EXCLUDED_CTIDS=$(echo "${INPUT_EXCL_CTIDS}" | xargs)
-    else
-        EXCLUDED_CTIDS="${DEFAULT_EXCL_CTIDS}"
+        echo ""
+        DEFAULT_EXCL_CTIDS="${EXCLUDED_CTIDS:-}"
+        read -rp "Which LXC CTIDs should be EXCLUDED from auto-updates? [${DEFAULT_EXCL_CTIDS:-none}] ('none' = clear): " INPUT_EXCL_CTIDS
+        if [[ "${INPUT_EXCL_CTIDS}" == "none" ]]; then
+            EXCLUDED_CTIDS=""
+        elif [[ -n "${INPUT_EXCL_CTIDS}" ]]; then
+            EXCLUDED_CTIDS=$(echo "${INPUT_EXCL_CTIDS}" | xargs)
+        else
+            EXCLUDED_CTIDS="${DEFAULT_EXCL_CTIDS}"
+        fi
+        if [[ -n "${EXCLUDED_CTIDS}" ]]; then
+            msg_ok "Excluded LXC CTIDs (will be skipped): ${EXCLUDED_CTIDS}"
+        else
+            msg_ok "No LXC containers excluded (all running LXCs will be updated)"
+        fi
     fi
-    if [[ -n "${EXCLUDED_CTIDS}" ]]; then
-        msg_ok "Excluded LXC CTIDs (will be skipped): ${EXCLUDED_CTIDS}"
-    else
-        msg_ok "No LXC containers excluded (all running LXCs will be updated)"
-    fi
-
+    
     # -----------------------------------------------------------------------
     # 3c. VM Discovery & Selection
     # -----------------------------------------------------------------------

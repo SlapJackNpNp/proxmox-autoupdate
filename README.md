@@ -8,6 +8,47 @@ Includes **script self-updates**, **smart pre-update snapshots**, **free disk sp
 
 ---
 
+
+## Installation (Interactive One-Liner on the Proxmox Host)
+
+Run this command as `root` on any new or existing Proxmox VE host:
+
+```bash
+curl -fsSL -H "Cache-Control: no-cache" "https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh?t=$(date +%s)" -o /tmp/install.sh && bash -n /tmp/install.sh && bash /tmp/install.sh && rm -f /tmp/install.sh
+```
+
+### Smart Re-Install & What the Installer Does
+1. **Downloads Core Scripts:** Installs or updates all scripts in `/opt/proxmox-autoupdate/`.
+2. **Validates Existing Configuration:** Checks `/opt/proxmox-autoupdate/config.env` for syntax validity and completeness:
+   - **If valid and complete:** Displays a summary of all existing settings and lets you confirm them with a single keypress (`[Y/n]`) without re-entering SMTP passwords or container selections.
+   - **If missing, incomplete, or declined:** Launches the full interactive setup wizard (pre-filling any existing values as defaults).
+3. **Server Identification:** Prompts for a friendly `SERVER_NAME` (e.g., `Lisa Proxmox`) used in logs, email sender display names, and alert subjects.
+4. **Discovers LXC Containers & VMs:** Lists all LXC containers (status, hostname, detected services) and QEMU VMs (status, name, QEMU Guest Agent status) and lets you choose which LXCs to exclude and which VMs to actively update.
+5. **Automated VM & QGA Provisioning:** For every selected Linux VM, the installer automatically:
+   - Enables `agent: 1` in the Proxmox VM hardware options (`qm set <vmid> --agent 1`) if not already active.
+   - Deploys a systemd drop-in (`Restart=always`) for `qemu-guest-agent.service` inside the guest so the agent recovers automatically after package updates.
+   - Installs the decoupled guest helper script (`/usr/local/bin/pve-vm-update.sh`) via `qm guest exec` and optionally verifies connectivity with a clean VM reboot.
+6. **Maintenance, Snapshot, Log & Reboot Policies:** Lets you configure script self-updates, snapshot retention, post-update disk cleanup, log retention (`0` = clear before each run, or keep `X` days), and automatic host reboots.
+7. **SMTP Email Alerting (`msmtp`):** Optionally installs `msmtp`, validates the recipient email address, offers presets for common providers (Gmail, GMX, Web.de, Outlook, Mailbox.org, iCloud, or Custom SMTP), stores credentials securely in `/etc/msmtprc` (`root:root`, `chmod 600`), and sends a test email with interactive delivery confirmation.
+
+---
+
+## Core Features & Major-Upgrade Protection
+
+- **Automatic Self-Update (`SELF_UPDATE`):** Before starting updates, `run-all-updates.sh` checks GitHub for newer script versions, verifies syntax with `bash -n`, updates changed scripts in `/opt/proxmox-autoupdate/`, and seamlessly restarts itself while keeping `config.env` and `/etc/msmtprc` untouched.
+- **Proxmox Host (`update-host.sh`):** Runs `apt-get update && apt-get dist-upgrade` non-interactively (`DEBIAN_FRONTEND=noninteractive`, `--force-confold`). Because `/etc/apt/sources.list` remains untouched, only minor and security updates within the current Proxmox VE major release are installed.
+- **Silent LXC OS Updates (`update-lxcs.sh`):** Executes non-interactive OS updates inside all running, non-excluded LXC containers via `pct exec` without `whiptail` prompts or release-branch changes (supports Debian/Ubuntu, Alpine, Fedora/RHEL/Rocky/Alma, Arch/CachyOS, and openSUSE).
+- **LXC Applications (`update-apps.sh`):** Automatically detects and updates **Docker** images & Compose stacks, **Home Assistant Core** (`venv`), and **Pi-hole** inside running, non-excluded LXC containers.
+- **Timeout-Free VM Updates (`update-vms.sh`):** Uses `qm guest exec` via the **QEMU Guest Agent** to trigger `/usr/local/bin/pve-vm-update.sh` inside selected VMs. Long-running updates (`pacman -Syu --noconfirm` on CachyOS/Arch, `apt-get dist-upgrade` on Debian/Ubuntu, `dnf upgrade` on Fedora/RHEL) are decoupled via `systemd-run --no-block` and polled via `/tmp/pve-vm-update.rc` to prevent Proxmox's 10-second `guest-exec` socket timeout.
+- **Smart Storage-Aware Snapshots (`CREATE_SNAPSHOTS` & `MAX_SNAPSHOTS`):** Creates a timestamped `pre-autoupdate-YYYYMMDD-HHMMSS` snapshot before updating each LXC/VM (skipped gracefully if storage does not support snapshots).
+  - If an **external backup storage** (`pbs`, `nfs`, `cifs`, or `glusterfs`) is active on the node, up to `MAX_SNAPSHOTS` (default: `3`) are retained and older ones are pruned.
+  - If **no external backup storage** is configured, local snapshots are automatically deleted immediately after a successful update to prevent local storage exhaustion (while being preserved if an update fails so you can roll back).
+- **Comprehensive Post-Update Cleanup (`CLEANUP_CACHES`):** Purges orphaned packages, package manager caches (`apt autoremove --purge && apt clean`, `paccache -rk1` / `pacman -Sc`, `dnf clean all`, `apk cache clean`), old systemd journals (`journalctl --vacuum-time=7d`), and unused Docker images/build caches across the host, LXCs, and VMs.
+- **Disk Space Guard & Error Email Alerts (`MIN_FREE_DISK_MB` & `NOTIFY_ON_ERROR`):** Verifies available root disk space before running. If disk space is low or any module logs an error or warning, an email alert is sent via `msmtp` identifying the `SERVER_NAME` along with the relevant log excerpt.
+- **Scheduled Host Reboot (`REBOOT_HOST_AFTER_UPDATE`):** Optionally triggers a clean `shutdown -r +1` after all updates and error notifications have completed so new kernels take effect immediately.
+
+---
+
 ## Execution Workflow (Visual Overview)
 
 The following flowchart illustrates the complete execution pipeline of `run-all-updates.sh`:
@@ -55,46 +96,6 @@ flowchart TD
     RebootCheck -- Yes --> RebootHost([Schedule Proxmox Host Reboot<br/>shutdown -r +1])
     RebootCheck -- No --> Done([Update Run Completed])
 ```
-
----
-
-## Installation (Interactive One-Liner on the Proxmox Host)
-
-Run this command as `root` on any new or existing Proxmox VE host:
-
-```bash
-curl -fsSL -H "Cache-Control: no-cache" "https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh?t=$(date +%s)" -o /tmp/install.sh && bash -n /tmp/install.sh && bash /tmp/install.sh && rm -f /tmp/install.sh
-```
-
-### Smart Re-Install & What the Installer Does
-1. **Downloads Core Scripts:** Installs or updates all scripts in `/opt/proxmox-autoupdate/`.
-2. **Validates Existing Configuration:** Checks `/opt/proxmox-autoupdate/config.env` for syntax validity and completeness:
-   - **If valid and complete:** Displays a summary of all existing settings and lets you confirm them with a single keypress (`[Y/n]`) without re-entering SMTP passwords or container selections.
-   - **If missing, incomplete, or declined:** Launches the full interactive setup wizard (pre-filling any existing values as defaults).
-3. **Server Identification:** Prompts for a friendly `SERVER_NAME` (e.g., `Lisa Proxmox`) used in logs, email sender display names, and alert subjects.
-4. **Discovers LXC Containers & VMs:** Lists all LXC containers (status, hostname, detected services) and QEMU VMs (status, name, QEMU Guest Agent status) and lets you choose which LXCs to exclude and which VMs to actively update.
-5. **Automated VM & QGA Provisioning:** For every selected Linux VM, the installer automatically:
-   - Enables `agent: 1` in the Proxmox VM hardware options (`qm set <vmid> --agent 1`) if not already active.
-   - Deploys a systemd drop-in (`Restart=always`) for `qemu-guest-agent.service` inside the guest so the agent recovers automatically after package updates.
-   - Installs the decoupled guest helper script (`/usr/local/bin/pve-vm-update.sh`) via `qm guest exec` and optionally verifies connectivity with a clean VM reboot.
-6. **Maintenance, Snapshot, Log & Reboot Policies:** Lets you configure script self-updates, snapshot retention, post-update disk cleanup, log retention (`0` = clear before each run, or keep `X` days), and automatic host reboots.
-7. **SMTP Email Alerting (`msmtp`):** Optionally installs `msmtp`, validates the recipient email address, offers presets for common providers (Gmail, GMX, Web.de, Outlook, Mailbox.org, iCloud, or Custom SMTP), stores credentials securely in `/etc/msmtprc` (`root:root`, `chmod 600`), and sends a test email with interactive delivery confirmation.
-
----
-
-## Core Features & Major-Upgrade Protection
-
-- **Automatic Self-Update (`SELF_UPDATE`):** Before starting updates, `run-all-updates.sh` checks GitHub for newer script versions, verifies syntax with `bash -n`, updates changed scripts in `/opt/proxmox-autoupdate/`, and seamlessly restarts itself while keeping `config.env` and `/etc/msmtprc` untouched.
-- **Proxmox Host (`update-host.sh`):** Runs `apt-get update && apt-get dist-upgrade` non-interactively (`DEBIAN_FRONTEND=noninteractive`, `--force-confold`). Because `/etc/apt/sources.list` remains untouched, only minor and security updates within the current Proxmox VE major release are installed.
-- **Silent LXC OS Updates (`update-lxcs.sh`):** Executes non-interactive OS updates inside all running, non-excluded LXC containers via `pct exec` without `whiptail` prompts or release-branch changes (supports Debian/Ubuntu, Alpine, Fedora/RHEL/Rocky/Alma, Arch/CachyOS, and openSUSE).
-- **LXC Applications (`update-apps.sh`):** Automatically detects and updates **Docker** images & Compose stacks, **Home Assistant Core** (`venv`), and **Pi-hole** inside running, non-excluded LXC containers.
-- **Timeout-Free VM Updates (`update-vms.sh`):** Uses `qm guest exec` via the **QEMU Guest Agent** to trigger `/usr/local/bin/pve-vm-update.sh` inside selected VMs. Long-running updates (`pacman -Syu --noconfirm` on CachyOS/Arch, `apt-get dist-upgrade` on Debian/Ubuntu, `dnf upgrade` on Fedora/RHEL) are decoupled via `systemd-run --no-block` and polled via `/tmp/pve-vm-update.rc` to prevent Proxmox's 10-second `guest-exec` socket timeout.
-- **Smart Storage-Aware Snapshots (`CREATE_SNAPSHOTS` & `MAX_SNAPSHOTS`):** Creates a timestamped `pre-autoupdate-YYYYMMDD-HHMMSS` snapshot before updating each LXC/VM (skipped gracefully if storage does not support snapshots).
-  - If an **external backup storage** (`pbs`, `nfs`, `cifs`, or `glusterfs`) is active on the node, up to `MAX_SNAPSHOTS` (default: `3`) are retained and older ones are pruned.
-  - If **no external backup storage** is configured, local snapshots are automatically deleted immediately after a successful update to prevent local storage exhaustion (while being preserved if an update fails so you can roll back).
-- **Comprehensive Post-Update Cleanup (`CLEANUP_CACHES`):** Purges orphaned packages, package manager caches (`apt autoremove --purge && apt clean`, `paccache -rk1` / `pacman -Sc`, `dnf clean all`, `apk cache clean`), old systemd journals (`journalctl --vacuum-time=7d`), and unused Docker images/build caches across the host, LXCs, and VMs.
-- **Disk Space Guard & Error Email Alerts (`MIN_FREE_DISK_MB` & `NOTIFY_ON_ERROR`):** Verifies available root disk space before running. If disk space is low or any module logs an error or warning, an email alert is sent via `msmtp` identifying the `SERVER_NAME` along with the relevant log excerpt.
-- **Scheduled Host Reboot (`REBOOT_HOST_AFTER_UPDATE`):** Optionally triggers a clean `shutdown -r +1` after all updates and error notifications have completed so new kernels take effect immediately.
 
 ---
 

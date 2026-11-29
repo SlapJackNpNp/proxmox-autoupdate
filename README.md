@@ -1,61 +1,87 @@
 # Proxmox Auto-Update Suite
 
-Automated update system for Proxmox VE hosts, LXC containers (leveraging official Proxmox VE Helper-Scripts), and QEMU Virtual Machines (including **CachyOS**, Arch, Debian, Ubuntu, and Fedora via QEMU Guest Agent) — **without unintended major release upgrades** (e.g., no automatic upgrade from Debian 13 to 14 or Proxmox VE 9 to 10).
+Automated, unattended update system for **Proxmox VE hosts**, **LXC containers** (operating systems & applications), and **QEMU Virtual Machines** (including **CachyOS**, Arch Linux, Debian, Ubuntu, and Fedora/RHEL via QEMU Guest Agent) — **without unintended major release upgrades** (e.g., no automatic upgrade from Debian 13 to 14 or Proxmox VE 9 to 10).
 
 > **Note:** This repository and its scripts were created with the assistance of AI.
 
 ---
 
-## Installation (One-Liner on the Proxmox Host)
+## Installation (Interactive One-Liner on the Proxmox Host)
 
-Run this command as `root` on your Proxmox host:
+Run this command as `root` on your Proxmox VE host:
 
 ```bash
-bash -c "$(curl -fsSL [https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh](https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh))"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh)"
 ```
 
-## How It Works & Major-Upgrade Protection
-
-- **Proxmox Host (`update-host.sh`):** Runs `apt-get update && apt-get dist-upgrade`. Since `/etc/apt/sources.list` remains untouched and the major version of `pve-manager` is actively verified beforehand, only minor and security updates are installed.
-- **LXC Operating Systems (`update-lxcs.sh`):** Directly invokes the official Proxmox VE Helper-Scripts [`update-lxcs.sh`](https://github.com/community-scripts/ProxmoxVE/blob/main/tools/pve/update-lxcs.sh) in unattended mode for all running containers without changing release branches.
-- **LXC Applications (`update-apps.sh`):** Directly invokes the official Proxmox VE Helper-Scripts [`update-apps.sh`](https://github.com/community-scripts/ProxmoxVE/blob/main/tools/pve/update-apps.sh) in unattended mode (`var_unattended=yes`, `var_backup=no`, `var_auto_reboot=no`).
-- **Virtual Machines / CachyOS (`update-vms.sh`):** Uses `qm guest exec` via the **QEMU Guest Agent** to detect the guest OS and run `pacman -Syu --noconfirm` on CachyOS/Arch VMs (as well as `apt-get upgrade` on Debian/Ubuntu and `dnf upgrade` on Fedora/RHEL). *(Requires `qemu-guest-agent` enabled in the VM and Proxmox VM Options).*
-- **Automation (`cron`):** Sets up a weekly cron job under `/etc/cron.d/proxmox-autoupdate` (Sundays at 03:00 AM).
+### What the Interactive Installer Does
+1. **Discovers LXC Containers & VMs:** Lists all existing LXC containers (status, hostname, detected apps) and QEMU VMs (status, name, QEMU Guest Agent state) on the host.
+2. **Interactive Selection:** Prompts you to choose which LXC containers to exclude and which VMs to actively include in automated updates.
+3. **Automated VM & QGA Provisioning:** For every selected Linux VM, the installer automatically:
+   - Enables `agent: 1` in the Proxmox VM hardware options (`qm set <vmid> --agent 1`) if not already active.
+   - Deploys a systemd drop-in (`Restart=always`) for `qemu-guest-agent.service` inside the guest so the agent recovers automatically after package updates.
+   - Installs the decoupled guest helper script (`/usr/local/bin/pve-vm-update.sh`) via `qm guest exec` and optionally verifies connectivity with a clean VM reboot.
+4. **Configuration & Cron Setup:** Saves all choices to `/opt/proxmox-autoupdate/config.env`, optionally configures the weekly cron job, and asks whether to run a full system update right away.
 
 ---
 
-## Configuration (`/opt/proxmox-autoupdate/config.env`)
+## How It Works & Major-Upgrade Protection
 
-All settings are stored in `/opt/proxmox-autoupdate/config.env` and will be preserved if you re-run `install.sh`.
+- **Proxmox Host (`update-host.sh`):** Runs `apt-get update && apt-get dist-upgrade` non-interactively (`DEBIAN_FRONTEND=noninteractive`, `--force-confold`). Because `/etc/apt/sources.list` remains untouched, only minor and security updates within the current Proxmox VE major release are installed.
+- **Silent LXC OS Updates (`update-lxcs.sh`):** Executes non-interactive OS updates inside all running, non-excluded LXC containers via `pct exec` without `whiptail` prompts or release-branch changes (supports Debian/Ubuntu, Alpine, Fedora/RHEL/Rocky/Alma, Arch/CachyOS, and openSUSE).
+- **LXC Applications (`update-apps.sh`):** Automatically detects and updates **Docker** images & Compose stacks, **Home Assistant Core** (`venv`), and **Pi-hole** inside running, non-excluded LXC containers.
+- **Timeout-Free VM Updates (`update-vms.sh`):** Uses `qm guest exec` via the **QEMU Guest Agent** to trigger `/usr/local/bin/pve-vm-update.sh` inside selected VMs. Long-running updates (`pacman -Syu --noconfirm` on CachyOS/Arch, `apt-get dist-upgrade` on Debian/Ubuntu, `dnf upgrade` on Fedora/RHEL) are decoupled via `systemd-run --no-block` and polled via `/tmp/pve-vm-update.rc` to prevent Proxmox's 10-second `guest-exec` socket timeout.
+- **Automation (`cron`) & Overlap Lock (`flock`):** Sets up a weekly cron job under `/etc/cron.d/proxmox-autoupdate` (Sundays at 03:00 AM) and uses `/var/run/proxmox-autoupdate.lock` to prevent overlapping runs.
 
-Edit the configuration file:
+---
+
+## Configuration & Usage (`/opt/proxmox-autoupdate/config.env`)
+
+All settings are stored in `/opt/proxmox-autoupdate/config.env`.
+
+Edit the configuration file anytime:
 ```bash
 nano /opt/proxmox-autoupdate/config.env
 ```
 
-### Example Configuration (Excluding Specific Containers & VMs)
+### Example Configuration
 
 ```bash
-# Container IDs to exclude completely from updates (uncomment and space-separate to use)
+# Container IDs to exclude completely from OS and app updates (space-separated)
 # Example: CT 100 (e.g., critical database) and CT 105 will be skipped
-#EXCLUDED_CTIDS="100 105"
+EXCLUDED_CTIDS="100 105"
 
-# VM IDs to exclude completely from updates (uncomment and space-separate to use)
-# Example: VM 200 and VM 205 will be skipped
-#EXCLUDED_VMIDS="200 205"
+# VM IDs to exclude completely from updates (space-separated)
+# Example: VM 100 (e.g., Home Assistant OS without guest-exec) will be skipped
+EXCLUDED_VMIDS="100"
+
+# Actively managed VM IDs (informational reference generated by install.sh)
+INCLUDED_VMIDS="106"
 
 # Enable Proxmox VE host updates (true/false)
 UPDATE_HOST="true"
 
-# Enable OS updates inside LXC containers via official Community-Script (true/false)
+# Enable silent OS updates inside LXC containers (true/false)
 UPDATE_LXC_OS="true"
 
-# Enable Proxmox VE Helper-Scripts application updates via official Community-Script (true/false)
+# Enable application updates (Docker, Home Assistant Core, Pi-hole) inside LXC containers (true/false)
 UPDATE_LXC_APPS="true"
 
 # Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
 UPDATE_VMS="true"
 ```
+
+### Running Modules Manually
+
+- **Run the entire update suite (with logging):**
+  ```bash
+  /opt/proxmox-autoupdate/run-all-updates.sh
+  ```
+- **Run individual modules separately:**
+  - Proxmox Host only: `/opt/proxmox-autoupdate/update-host.sh`
+  - LXC Operating Systems only: `/opt/proxmox-autoupdate/update-lxcs.sh`
+  - LXC Applications only: `/opt/proxmox-autoupdate/update-apps.sh`
+  - Virtual Machines only: `/opt/proxmox-autoupdate/update-vms.sh`
 
 ---
 
@@ -85,11 +111,19 @@ The line follows the standard `Minute Hour Day Month Weekday User Command` forma
 ### 1. Manual Run & Live Output
 To test immediately whether all scripts run cleanly without conflicts:
 ```bash
-/opt/proxmox-autoupdate/run-all-updates.sh | tee -a /var/log/proxmox-autoupdate.log
+/opt/proxmox-autoupdate/run-all-updates.sh
 ```
+*(Note: `run-all-updates.sh` automatically prints live output to the console and appends all output to `/var/log/proxmox-autoupdate.log`.)*
 
 ### 2. Inspecting Update Logs
-- **View the full log:** `cat /var/log/proxmox-autoupdate.log`
+- **View the last 50 log lines:**
+  ```bash
+  tail -n 50 /var/log/proxmox-autoupdate.log
+  ```
+- **View the full log:**
+  ```bash
+  cat /var/log/proxmox-autoupdate.log
+  ```
 - **Filter for warnings and errors only:**
   ```bash
   grep -iE "warnung|warning|error|err:|failed|fehlgeschlagen|abgebrochen" /var/log/proxmox-autoupdate.log
@@ -102,5 +136,5 @@ To test immediately whether all scripts run cleanly without conflicts:
   ```
 - **Overlap protection (`flock`):** `run-all-updates.sh` uses `/var/run/proxmox-autoupdate.lock` to ensure two update runs never overlap. If a manual run exits with an active-process warning, check `ps aux | grep run-all-updates` to see if a background run is currently in progress.
 
-### 4. Updating to the Latest Script Version
-Whenever you update the scripts in this repository, simply re-run the installation one-liner on your Proxmox host. Your existing `config.env` will **not** be overwritten.
+### 4. Re-Running Setup or Updating to the Latest Script Version
+To update all scripts to the latest version from GitHub or re-run the interactive container/VM selection wizard, simply execute the installation one-liner again on your Proxmox

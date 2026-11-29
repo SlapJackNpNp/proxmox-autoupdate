@@ -26,6 +26,14 @@ msg_ok()   { echo -e " ${CM} ${GN}$1${CL}"; }
 msg_warn() { echo -e " ${WARN} ${YW}$1${CL}"; }
 msg_err()  { echo -e " ${CROSS} ${RD}$1${CL}"; }
 
+is_valid_email() {
+    local email="$1"
+    if [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
 header() {
     if command -v clear >/dev/null 2>&1; then
         clear
@@ -211,13 +219,13 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
         need_reboot=0
         case "${agent_cfg}" in
             ""|0*)
-                msg_warn "QEMU Guest Agent is disabled in Proxmox for VM ${vmid}. Enabling agent=1"
+                msg_warn "QEMU Guest Agent is disabled in Proxmox VM hardware options for VM ${vmid}. Enabling it now"
                 qm set "$vmid" --agent 1 >/dev/null
-                msg_ok "Proxmox option 'agent: 1' enabled (VM reboot required)"
+                msg_ok "QEMU Guest Agent enabled in Proxmox VM hardware options (VM reboot required)"
                 need_reboot=1
                 ;;
             *)
-                msg_ok "Proxmox option 'agent: 1' is active"
+                msg_ok "QEMU Guest Agent is enabled in Proxmox VM hardware options"
                 ;;
         esac
 
@@ -310,14 +318,76 @@ if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
 
     while true; do
         echo ""
-        echo -e " ${INFO} Enter your SMTP credentials (stored locally in ${MSMTP_CONF} with chmod 600):"
-        read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
-        read -rp "   SMTP Host (e.g., smtp.gmail.com, mail.gmx.net, smtp.web.de): " SMTP_HOST
-        read -rp "   SMTP Port [587]: " SMTP_PORT
-        SMTP_PORT="${SMTP_PORT:-587}"
+        # 3a. Validate recipient email address
+        while true; do
+            read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
+            NOTIFY_EMAIL=$(echo "${NOTIFY_EMAIL}" | xargs)
+            if is_valid_email "${NOTIFY_EMAIL}"; then
+                msg_ok "Valid recipient email address: ${NOTIFY_EMAIL}"
+                break
+            else
+                msg_err "Invalid email format '${NOTIFY_EMAIL}'. Please enter a valid address (e.g., user@example.com)."
+            fi
+        done
+
+        # 3b. Select SMTP provider preset or manual entry
+        echo ""
+        echo -e " ${INFO} Select your outgoing SMTP email provider:"
+        echo "   1) Gmail / Google Workspace  (smtp.gmail.com, Port 587)"
+        echo "   2) GMX                       (mail.gmx.net, Port 587)"
+        echo "   3) Web.de                    (smtp.web.de, Port 587)"
+        echo "   4) Outlook / Microsoft 365   (smtp-mail.outlook.com, Port 587)"
+        echo "   5) Mailbox.org               (smtp.mailbox.org, Port 587)"
+        echo "   6) iCloud Mail               (smtp.mail.me.com, Port 587)"
+        echo "   7) Manual / Custom SMTP Server"
+        read -rp "   Choose provider [1-7]: " PROVIDER_CHOICE
+
+        PROVIDER_HINT=""
+        case "${PROVIDER_CHOICE}" in
+            1)
+                SMTP_HOST="smtp.gmail.com"
+                SMTP_PORT="587"
+                PROVIDER_HINT="Note: Gmail requires a 16-character Google App Password (with 2FA enabled)."
+                ;;
+            2)
+                SMTP_HOST="mail.gmx.net"
+                SMTP_PORT="587"
+                PROVIDER_HINT="Note: Ensure POP3/IMAP/SMTP access is enabled in your GMX account settings."
+                ;;
+            3)
+                SMTP_HOST="smtp.web.de"
+                SMTP_PORT="587"
+                PROVIDER_HINT="Note: Ensure POP3/IMAP/SMTP access is enabled in your Web.de account settings."
+                ;;
+            4)
+                SMTP_HOST="smtp-mail.outlook.com"
+                SMTP_PORT="587"
+                ;;
+            5)
+                SMTP_HOST="smtp.mailbox.org"
+                SMTP_PORT="587"
+                ;;
+            6)
+                SMTP_HOST="smtp.mail.me.com"
+                SMTP_PORT="587"
+                PROVIDER_HINT="Note: iCloud requires an app-specific password generated at appleid.apple.com."
+                ;;
+            *)
+                read -rp "   SMTP Host (e.g., mail.yourdomain.com): " SMTP_HOST
+                read -rp "   SMTP Port [587]: " SMTP_PORT
+                SMTP_PORT="${SMTP_PORT:-587}"
+                ;;
+        esac
+
+        msg_ok "SMTP server configured: ${SMTP_HOST} (Port ${SMTP_PORT})"
+        if [[ -n "${PROVIDER_HINT}" ]]; then
+            echo -e " ${INFO} ${YW}${PROVIDER_HINT}${CL}"
+        fi
+
         read -rp "   SMTP Username (usually your sender email address): " SMTP_USER
+        SMTP_USER=$(echo "${SMTP_USER}" | xargs)
         read -rp "   Sender 'From' Address [${SMTP_USER}]: " SMTP_FROM
-        SMTP_FROM="${SMTP_FROM:-${SMTP_USER}}"
+        SMTP_FROM=$(echo "${SMTP_FROM:-${SMTP_USER}}" | xargs)
         read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
         echo ""
 

@@ -35,8 +35,10 @@ for vmid in $VMIDS; do
         continue
     fi
 
-    echo "-> Aktualisiere VM $vmid über QEMU Guest Agent..."
-    qm guest exec "$vmid" -- /bin/bash -c '
+    echo "-> Starte Update in VM $vmid über QEMU Guest Agent..."
+
+    # Asynchron starten (--synchronous 0), um das 10-Sekunden-Timeout von qm guest exec zu umgehen
+    EXEC_OUT=$(qm guest exec "$vmid" --synchronous 0 -- /bin/bash -c '
         if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then
             echo "Erkannt: CachyOS / Arch Linux"
             pacman -Syu --noconfirm
@@ -50,7 +52,39 @@ for vmid in $VMIDS; do
         else
             echo "Unbekanntes OS in VM – überspringe."
         fi
-    ' || echo "WARNUNG: VM-Update für VM $vmid meldete einen Fehler."
+    ' 2>&1) || {
+        echo "WARNUNG: VM $vmid unterstützt kein guest-exec (z.B. Home Assistant OS) oder meldete einen Fehler. Überspringe."
+        continue
+    }
+
+    PID=$(echo "$EXEC_OUT" | grep -oE '"pid"\s*:\s*[0-9]+' | grep -oE '[0-9]+')
+    if [[ -z "$PID" ]]; then
+        echo "WARNUNG: Konnte PID für VM $vmid nicht ermitteln ($EXEC_OUT)."
+        continue
+    fi
+
+    # Warten, bis der Update-Prozess in der VM beendet ist (max. 30 Minuten)
+    TIMEOUT=1800
+    ELAPSED=0
+    while [[ $ELAPSED -lt $TIMEOUT ]]; do
+        STATUS_JSON=$(qm guest exec-status "$vmid" "$PID" 2>/dev/null || true)
+        if echo "$STATUS_JSON" | grep -qE '"exited"\s*:\s*(1|true)'; then
+            EXIT_CODE=$(echo "$STATUS_JSON" | grep -oE '"exitcode"\s*:\s*[0-9]+' | grep -oE '[0-9]+' || echo "1")
+            echo "$STATUS_JSON" | python3 -c 'import sys, json; d=json.load(sys.stdin); print(d.get("out-data","").strip()); err=d.get("err-data","").strip(); print(err) if err else None' 2>/dev/null || true
+            if [[ "$EXIT_CODE" == "0" ]]; then
+                echo "-> VM $vmid erfolgreich aktualisiert."
+            else
+                echo "WARNUNG: Update in VM $vmid endete mit Exit-Code $EXIT_CODE."
+            fi
+            break
+        fi
+        sleep 5
+        ELAPSED=$((ELAPSED + 5))
+    done
+
+    if [[ $ELAPSED -ge $TIMEOUT ]]; then
+        echo "WARNUNG: Timeout nach 30 Minuten für VM $vmid."
+    fi
 done
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] VM-Updates abgeschlossen."

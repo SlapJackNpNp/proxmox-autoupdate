@@ -21,14 +21,14 @@ CROSS="${RD}✖️${CL}"
 INFO="${BL}ℹ️${CL}"
 WARN="${YW}⚠️${CL}"
 
-msg_info() { echo -e " ${INFO} ${BL}$1...${CL}"; }
-msg_ok()   { echo -e " ${CM} ${GN}$1${CL}"; }
-msg_warn() { echo -e " ${WARN} ${YW}$1${CL}"; }
-msg_err()  { echo -e " ${CROSS} ${RD}$1${CL}"; }
+msg_info() { echo -e " ${INFO}${BL}$1...${CL}"; }
+msg_ok()   { echo -e " ${CM}${GN}$1${CL}"; }
+msg_warn() { echo -e " ${WARN}${YW}$1${CL}"; }
+msg_err()  { echo -e " ${CROSS}${RD}$1${CL}"; }
 
 is_valid_email() {
     local email="$1"
-    if [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+    if [[ "$email" =~ ^[A-Za-z0-9._\%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
         return 0
     fi
     return 1
@@ -202,6 +202,7 @@ if [[ -f "${CONFIG_FILE}" ]]; then
             "NOTIFY_ON_ERROR"
             "MIN_FREE_DISK_MB"
             "LOG_RETENTION_DAYS"
+            "CREATE_VZDUMP"
             "CREATE_SNAPSHOTS"
             "MAX_SNAPSHOTS"
             "CLEANUP_CACHES"
@@ -213,6 +214,8 @@ if [[ -f "${CONFIG_FILE}" ]]; then
         )
         REQUIRED_DEFINED=(
             "NOTIFY_EMAIL"
+            "BACKUP_STORAGE_ID"
+            "BACKUP_PRUNE_RULE"
             "EXCLUDED_CTIDS"
             "EXCLUDED_VMIDS"
             "INCLUDED_VMIDS"
@@ -253,7 +256,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
     printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
     printf " • %-24s : %s\n" "Excluded VMIDs" "${EXCLUDED_VMIDS:-none}"
-    printf " • %-24s : %s (keep last %s if external backup exists)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
+    printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP}" "${BACKUP_STORAGE_ID:-none}"
+    printf " • %-24s : %s (max %s)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
     printf " • %-24s : %s\n" "Post-Update Cleanup" "${CLEANUP_CACHES}"
     printf " • %-24s : %s days (0 = clear before run)\n" "Log Retention" "${LOG_RETENTION_DAYS}"
     printf " • %-24s : %s MB\n" "Min. Free Disk Space" "${MIN_FREE_DISK_MB}"
@@ -275,6 +279,9 @@ fi
 # 3. Full Interactive Setup (runs if config missing/invalid or user declined)
 # ---------------------------------------------------------------------------
 if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
+    # -----------------------------------------------------------------------
+    # 3a. Server Identification
+    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   🏷️  Server Identification${CL}"
@@ -284,7 +291,9 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     SERVER_NAME="${INPUT_SERVER_NAME:-${DEFAULT_SERVER_NAME}}"
     msg_ok "Server name set to: ${SERVER_NAME}"
 
-    # 3a. LXC Discovery & Selection
+    # -----------------------------------------------------------------------
+    # 3b. LXC Discovery & Selection
+    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   📦 Detected LXC Containers on this Host${CL}"
@@ -326,7 +335,9 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_ok "No LXC containers excluded (all running LXCs will be updated)"
     fi
 
-    # 3b. VM Discovery & Selection
+    # -----------------------------------------------------------------------
+    # 3c. VM Discovery & Selection
+    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   🖥️  Detected Virtual Machines (VMs) on this Host${CL}"
@@ -402,10 +413,12 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_ok "No VMs selected for updates (all VMs will be skipped)"
     fi
 
-    # 3c. Maintenance, Snapshots, Logs & Reboot Options
+    # -----------------------------------------------------------------------
+    # 3d. Maintenance, Backups/Snapshots, Logs & Reboot Options
+    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
-    echo -e "${BOLD}   ⚙️  Maintenance, Snapshots, Logs & Reboot Options${CL}"
+    echo -e "${BOLD}   ⚙️  Maintenance, Backups/Snapshots, Logs & Reboot Options${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
 
     read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/N, default: Y]: " ASK_SELF_UPDATE
@@ -417,26 +430,86 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_info "Automatic script self-update disabled"
     fi
 
-    EXT_BACKUP_STORAGES=$(pvesm status --content backup 2>/dev/null | awk 'NR>1 && $3=="active" && ($2=="pbs" || $2=="nfs" || $2=="cifs" || $2=="glusterfs") {print $1 " (" $2 ")"}' | xargs || true)
-    if [[ -n "${EXT_BACKUP_STORAGES}" ]]; then
-        msg_ok "External backup storage detected: ${EXT_BACKUP_STORAGES}"
+    EXT_BACKUP_INFO=$(awk '
+        /^(pbs|nfs|cifs|glusterfs):/ {
+            split($0, a, ": ")
+            st_type = a[1]
+            st_id = a[2]
+            is_backup = 0
+            disabled = 0
+            prune = ""
+            next
+        }
+        /^[a-z]+:/ {
+            if (st_id != "" && is_backup == 1 && disabled == 0) {
+                print st_id "|" st_type "|" prune
+            }
+            st_id = ""
+            next
+        }
+        /^[[:space:]]+content[[:space:]]+/ && $0 ~ /backup/ { is_backup = 1 }
+        /^[[:space:]]+disable[[:space:]]+1/ { disabled = 1 }
+        /^[[:space:]]+prune-backups[[:space:]]+/ {
+            sub(/^[[:space:]]+prune-backups[[:space:]]+/, "", $0)
+            prune = $0
+        }
+        END {
+            if (st_id != "" && is_backup == 1 && disabled == 0) {
+                print st_id "|" st_type "|" prune
+            }
+        }
+    ' /etc/pve/storage.cfg 2>/dev/null | head -n 1 || true)
+
+    BACKUP_STORAGE_ID=""
+    BACKUP_PRUNE_RULE=""
+    DETECTED_KEEP_LAST=""
+
+    if [[ -n "${EXT_BACKUP_INFO}" ]]; then
+        IFS='|' read -r BKP_ID BKP_TYPE BKP_PRUNE <<< "${EXT_BACKUP_INFO}"
+        BACKUP_STORAGE_ID="${BKP_ID}"
+        BACKUP_PRUNE_RULE="${BKP_PRUNE}"
+        msg_ok "External backup storage detected: ${BKP_ID} (${BKP_TYPE})"
+        if [[ -n "${BKP_PRUNE}" ]]; then
+            PRUNE_DISPLAY=$(echo "${BKP_PRUNE}" | sed -E 's/keep-last=/Last: /g; s/keep-daily=/Daily: /g; s/keep-weekly=/Weekly: /g; s/keep-monthly=/Monthly: /g; s/keep-yearly=/Yearly: /g; s/keep-hourly=/Hourly: /g; s/,/, /g')
+            DETECTED_KEEP_LAST=$(echo "${BKP_PRUNE}" | grep -oE 'keep-last=[0-9]+' | cut -d= -f2 || true)
+            echo -e " ${INFO} Configured Proxmox Backup Retention on '${BOLD}${BKP_ID}${CL}': ${GN}${PRUNE_DISPLAY}${CL}"
+        fi
     else
-        msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
+        msg_warn "No external backup storage (PBS/NFS/CIFS) detected – local temporary snapshots will be used."
     fi
 
-    read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/N, default: Y]: " ASK_SNAP
-    if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
-        CREATE_SNAPSHOTS="true"
-        read -rp "How many 'pre-autoupdate' snapshots should be kept if an external backup storage exists? [${MAX_SNAPSHOTS:-3}]: " INPUT_MAX_SNAP
-        MAX_SNAPSHOTS="${INPUT_MAX_SNAP:-${MAX_SNAPSHOTS:-3}}"
-        if ! [[ "${MAX_SNAPSHOTS}" =~ ^[1-9][0-9]*$ ]]; then
-            MAX_SNAPSHOTS=3
+    if [[ -n "${BACKUP_STORAGE_ID}" ]]; then
+        read -rp "Run a full vzdump backup to '${BACKUP_STORAGE_ID}' before updating each LXC/VM? [Y/N, default: Y]: " ASK_VZDUMP
+        if [[ "${ASK_VZDUMP:-Y}" =~ ^[JjYy]$ ]]; then
+            CREATE_VZDUMP="true"
+            CREATE_SNAPSHOTS="false"
+            MAX_SNAPSHOTS="${DETECTED_KEEP_LAST:-3}"
+            msg_ok "Pre-update vzdump backup to '${BACKUP_STORAGE_ID}' enabled"
+        else
+            CREATE_VZDUMP="false"
+            read -rp "Create local 'pre-autoupdate' snapshots instead? [Y/N, default: Y]: " ASK_SNAP
+            if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
+                CREATE_SNAPSHOTS="true"
+                MAX_SNAPSHOTS="${DETECTED_KEEP_LAST:-3}"
+                msg_ok "Local pre-update snapshots enabled (keep last ${MAX_SNAPSHOTS})"
+            else
+                CREATE_SNAPSHOTS="false"
+                MAX_SNAPSHOTS="0"
+                msg_info "Pre-update backups and snapshots disabled"
+            fi
         fi
-        msg_ok "Pre-update snapshots enabled (keep last ${MAX_SNAPSHOTS} if external backup exists; auto-delete after successful update if local-only)"
     else
-        CREATE_SNAPSHOTS="false"
-        MAX_SNAPSHOTS="0"
-        msg_info "Automatic pre-update snapshots disabled"
+        CREATE_VZDUMP="false"
+        read -rp "Create temporary local 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/N, default: Y]: " ASK_SNAP
+        if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
+            CREATE_SNAPSHOTS="true"
+            MAX_SNAPSHOTS="1"
+            msg_ok "Temporary local pre-update snapshots enabled (auto-deleted after successful update)"
+        else
+            CREATE_SNAPSHOTS="false"
+            MAX_SNAPSHOTS="0"
+            msg_info "Automatic pre-update snapshots disabled"
+        fi
     fi
 
     read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/N, default: Y]: " ASK_CLEANUP
@@ -481,7 +554,9 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     UPDATE_LXC_APPS="${UPDATE_LXC_APPS:-true}"
     UPDATE_VMS="${UPDATE_VMS:-true}"
 
-    # 3d. Configure & verify selected VMs
+    # -----------------------------------------------------------------------
+    # 3e. Configure & verify selected VMs
+    # -----------------------------------------------------------------------
     if [[ -n "${INCLUDED_VMIDS}" ]]; then
         echo ""
         echo -e "${BL}---------------------------------------------------------------------${CL}"
@@ -631,7 +706,9 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         done
     fi
 
-    # 3e. Email Error Notification Setup & Verification (msmtp)
+    # -----------------------------------------------------------------------
+    # 3f. Email Error Notification Setup & Verification (msmtp)
+    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   📧 Email Alerting on Update Errors (SMTP / msmtp)${CL}"
@@ -782,7 +859,9 @@ EOF
         msg_info "Email notifications skipped."
     fi
 
-    # 3f. Write configuration file
+    # -----------------------------------------------------------------------
+    # 3g. Write configuration file (/opt/proxmox-autoupdate/config.env)
+    # -----------------------------------------------------------------------
     echo ""
     msg_info "Writing configuration to ${CONFIG_FILE}"
     cat <<EOF > "${CONFIG_FILE}"
@@ -804,6 +883,15 @@ MIN_FREE_DISK_MB="${MIN_FREE_DISK_MB}"
 
 # Log retention in days (0 = clear log before every run; >0 = keep entries from the last X days)
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS}"
+
+# Run full vzdump backup to external backup storage before updating LXCs/VMs (true/false)
+CREATE_VZDUMP="${CREATE_VZDUMP}"
+
+# Target storage ID for pre-update vzdump backups (e.g., nas-backup)
+BACKUP_STORAGE_ID="${BACKUP_STORAGE_ID}"
+
+# Proxmox prune-backups rule read from storage.cfg (e.g., keep-last=3,keep-daily=1)
+BACKUP_PRUNE_RULE="${BACKUP_PRUNE_RULE}"
 
 # Create timestamped 'pre-autoupdate-*' snapshots before updating LXCs/VMs (true/false)
 CREATE_SNAPSHOTS="${CREATE_SNAPSHOTS}"
@@ -870,7 +958,8 @@ echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
 echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
 echo -e " • Self-Update       : ${BOLD}${SELF_UPDATE}${CL}"
-echo -e " • Pre-Snapshots     : ${BOLD}${CREATE_SNAPSHOTS} (keep last ${MAX_SNAPSHOTS} if external backup exists)${CL}"
+echo -e " • Pre-vzdump Backup : ${BOLD}${CREATE_VZDUMP} (${BACKUP_STORAGE_ID:-none})${CL}"
+echo -e " • Pre-Snapshots     : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOTS})${CL}"
 echo -e " • Disk Cleanup      : ${BOLD}${CLEANUP_CACHES}${CL}"
 echo -e " • Log Retention     : ${BOLD}${LOG_RETENTION_DAYS} days (0 = clear before run)${CL}"
 echo -e " • Host Reboot After : ${BOLD}${REBOOT_HOST_AFTER_UPDATE}${CL}"

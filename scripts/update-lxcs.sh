@@ -35,7 +35,8 @@ run_pre_update_backup_or_snapshot() {
         if [[ -n "${BACKUP_PRUNE_RULE}" ]]; then
             prune_args=(--prune-backups "${BACKUP_PRUNE_RULE}")
         fi
-        if vzdump "${ctid}" --storage "${BACKUP_STORAGE_ID}" --mode snapshot --compress zstd --notes-template "pre-autoupdate ({{guestname}})" "${prune_args[@]}" >/dev/null 2>&1; then
+        # --notification-mode legacy-sendmail + --mailnotification failure suppresses success emails from vzdump
+        if vzdump "${ctid}" --storage "${BACKUP_STORAGE_ID}" --mode snapshot --compress zstd --notification-mode legacy-sendmail --mailnotification failure --notes-template "pre-autoupdate ({{guestname}})" "${prune_args[@]}" >/dev/null 2>&1; then
             echo "[$(date '+%Y-%m-%d %H:%M:%S')] [CT ${ctid}] vzdump backup completed on '${BACKUP_STORAGE_ID}'."
             return 0
         else

@@ -34,6 +34,116 @@ is_valid_email() {
     return 1
 }
 
+detect_lxc_apps() {
+    local ctid="$1"
+    pct exec "$ctid" -- /bin/sh -c '
+        found=""
+        add_app() {
+            case " $found " in
+                *" $1 "*) ;;
+                *) found="${found}${found:+ }$1" ;;
+            esac
+        }
+
+        # Containers & Management
+        if command -v docker >/dev/null 2>&1; then add_app "Docker"; fi
+        if command -v podman >/dev/null 2>&1; then add_app "Podman"; fi
+        if [ -d /opt/portainer ] || systemctl is-active portainer >/dev/null 2>&1; then add_app "Portainer"; fi
+        if [ -d /opt/komodo ] || systemctl is-active komodo >/dev/null 2>&1; then add_app "Komodo"; fi
+        if [ -d /opt/dockge ] || systemctl is-active dockge >/dev/null 2>&1; then add_app "Dockge"; fi
+
+        # Smart Home & IoT
+        if [ -x /srv/homeassistant/bin/hass ] || systemctl is-active homeassistant >/dev/null 2>&1; then add_app "HomeAssistant"; fi
+        if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then add_app "evcc"; fi
+        if command -v node-red >/dev/null 2>&1 || systemctl is-active nodered >/dev/null 2>&1; then add_app "Node-RED"; fi
+        if [ -d /opt/zigbee2mqtt ] || systemctl is-active zigbee2mqtt >/dev/null 2>&1; then add_app "Zigbee2MQTT"; fi
+        if command -v mosquitto >/dev/null 2>&1 || systemctl is-active mosquitto >/dev/null 2>&1; then add_app "Mosquitto"; fi
+        if [ -d /opt/iobroker ] || systemctl is-active iobroker >/dev/null 2>&1; then add_app "ioBroker"; fi
+        if [ -d /opt/esphome ] || systemctl is-active esphome >/dev/null 2>&1; then add_app "ESPHome"; fi
+        if [ -d /opt/zwave-js-ui ] || systemctl is-active zwave-js-ui >/dev/null 2>&1; then add_app "Z-Wave-JS-UI"; fi
+        if [ -d /opt/frigate ] || systemctl is-active frigate >/dev/null 2>&1; then add_app "Frigate"; fi
+        if [ -d /opt/go2rtc ] || systemctl is-active go2rtc >/dev/null 2>&1; then add_app "go2rtc"; fi
+        if [ -d /opt/scrypted ] || systemctl is-active scrypted >/dev/null 2>&1; then add_app "Scrypted"; fi
+
+        # Networking, DNS, VPN & Proxies
+        if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then add_app "AdGuardHome"; fi
+        if systemctl is-active pihole-FTL >/dev/null 2>&1 || command -v pihole >/dev/null 2>&1; then add_app "Pi-hole"; fi
+        if [ -d /etc/technitium ] || systemctl is-active technitium-dns >/dev/null 2>&1; then add_app "Technitium-DNS"; fi
+        if command -v blocky >/dev/null 2>&1 || systemctl is-active blocky >/dev/null 2>&1; then add_app "Blocky"; fi
+        if [ -d /app ] && [ -f /app/index.js ] && grep -qi "nginx-proxy-manager" /app/package.json 2>/dev/null; then add_app "NginxProxyManager"; fi
+        if command -v caddy >/dev/null 2>&1 || systemctl is-active caddy >/dev/null 2>&1; then add_app "Caddy"; fi
+        if command -v traefik >/dev/null 2>&1 || systemctl is-active traefik >/dev/null 2>&1; then add_app "Traefik"; fi
+        if command -v tailscale >/dev/null 2>&1 || systemctl is-active tailscaled >/dev/null 2>&1; then add_app "Tailscale"; fi
+        if command -v wg >/dev/null 2>&1 || systemctl is-active wg-quick@wg0 >/dev/null 2>&1; then add_app "WireGuard"; fi
+        if command -v cloudflared >/dev/null 2>&1 || systemctl is-active cloudflared >/dev/null 2>&1; then add_app "Cloudflared"; fi
+        if [ -d /usr/lib/unifi ] || systemctl is-active unifi >/dev/null 2>&1; then add_app "UniFi"; fi
+        if [ -d /opt/tplink/EAPController ] || systemctl is-active tpeap >/dev/null 2>&1; then add_app "Omada"; fi
+
+        # Monitoring, Databases & Dashboards
+        if command -v influxd >/dev/null 2>&1 || systemctl is-active influxdb >/dev/null 2>&1 || systemctl is-active influxd >/dev/null 2>&1; then add_app "InfluxDB"; fi
+        if command -v grafana-server >/dev/null 2>&1 || systemctl is-active grafana-server >/dev/null 2>&1; then add_app "Grafana"; fi
+        if command -v prometheus >/dev/null 2>&1 || systemctl is-active prometheus >/dev/null 2>&1; then add_app "Prometheus"; fi
+        if [ -d /opt/uptime-kuma ] || systemctl is-active uptime-kuma >/dev/null 2>&1; then add_app "Uptime-Kuma"; fi
+        if command -v zabbix_server >/dev/null 2>&1 || systemctl is-active zabbix-server >/dev/null 2>&1; then add_app "Zabbix"; fi
+        if [ -d /opt/homepage ] || systemctl is-active homepage >/dev/null 2>&1; then add_app "Homepage"; fi
+        if [ -d /opt/homarr ] || systemctl is-active homarr >/dev/null 2>&1; then add_app "Homarr"; fi
+        if [ -d /opt/heimdall ] || systemctl is-active heimdall >/dev/null 2>&1; then add_app "Heimdall"; fi
+
+        # Media, Photos & Documents
+        if command -v jellyfin >/dev/null 2>&1 || systemctl is-active jellyfin >/dev/null 2>&1; then add_app "Jellyfin"; fi
+        if systemctl is-active plexmediaserver >/dev/null 2>&1; then add_app "Plex"; fi
+        if systemctl is-active emby-server >/dev/null 2>&1; then add_app "Emby"; fi
+        if [ -d /opt/immich ] || systemctl is-active immich-web >/dev/null 2>&1 || systemctl is-active immich-server >/dev/null 2>&1; then add_app "Immich"; fi
+        if [ -d /opt/paperless ] || systemctl is-active paperless-webserver >/dev/null 2>&1; then add_app "Paperless-ngx"; fi
+        if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then add_app "Nextcloud"; fi
+        if [ -d /opt/vaultwarden ] || systemctl is-active vaultwarden >/dev/null 2>&1; then add_app "Vaultwarden"; fi
+        if [ -d /opt/mealie ] || systemctl is-active mealie >/dev/null 2>&1; then add_app "Mealie"; fi
+        if [ -d /opt/tandoor ] || systemctl is-active tandoor >/dev/null 2>&1; then add_app "Tandoor"; fi
+        if [ -d /var/www/bookstack ]; then add_app "BookStack"; fi
+        if [ -d /opt/stirling-pdf ] || systemctl is-active stirlingpdf >/dev/null 2>&1; then add_app "Stirling-PDF"; fi
+        if [ -d /opt/vikunja ] || systemctl is-active vikunja >/dev/null 2>&1; then add_app "Vikunja"; fi
+        if command -v syncthing >/dev/null 2>&1 || systemctl is-active syncthing@root >/dev/null 2>&1; then add_app "Syncthing"; fi
+
+        # Automation, Auth & AI
+        if command -v n8n >/dev/null 2>&1 || systemctl is-active n8n >/dev/null 2>&1; then add_app "n8n"; fi
+        if [ -d /opt/authentik ] || systemctl is-active authentik-server >/dev/null 2>&1; then add_app "Authentik"; fi
+        if [ -d /opt/keycloak ] || systemctl is-active keycloak >/dev/null 2>&1; then add_app "Keycloak"; fi
+        if command -v ollama >/dev/null 2>&1 || systemctl is-active ollama >/dev/null 2>&1; then add_app "Ollama"; fi
+        if [ -d /opt/open-webui ] || systemctl is-active open-webui >/dev/null 2>&1; then add_app "Open-WebUI"; fi
+        if [ -d /opt/gotify ] || systemctl is-active gotify >/dev/null 2>&1; then add_app "Gotify"; fi
+        if command -v ntfy >/dev/null 2>&1 || systemctl is-active ntfy >/dev/null 2>&1; then add_app "ntfy"; fi
+
+        # *arr Stack & Downloaders
+        if [ -d /opt/Sonarr ] || systemctl is-active sonarr >/dev/null 2>&1; then add_app "Sonarr"; fi
+        if [ -d /opt/Radarr ] || systemctl is-active radarr >/dev/null 2>&1; then add_app "Radarr"; fi
+        if [ -d /opt/Prowlarr ] || systemctl is-active prowlarr >/dev/null 2>&1; then add_app "Prowlarr"; fi
+        if [ -d /opt/Lidarr ] || systemctl is-active lidarr >/dev/null 2>&1; then add_app "Lidarr"; fi
+        if [ -d /opt/Bazarr ] || systemctl is-active bazarr >/dev/null 2>&1; then add_app "Bazarr"; fi
+        if [ -d /opt/overseerr ] || systemctl is-active overseerr >/dev/null 2>&1; then add_app "Overseerr"; fi
+        if [ -d /opt/jellyseerr ] || systemctl is-active jellyseerr >/dev/null 2>&1; then add_app "Jellyseerr"; fi
+        if command -v qbittorrent-nox >/dev/null 2>&1 || systemctl is-active qbittorrent-nox >/dev/null 2>&1; then add_app "qBittorrent"; fi
+        if [ -d /opt/sabnzbd ] || systemctl is-active sabnzbd >/dev/null 2>&1; then add_app "SABnzbd"; fi
+
+        # Generic Community-Scripts fallback: inspect custom systemd units in /etc/systemd/system
+        if [ -z "$found" ] && [ -d /etc/systemd/system ]; then
+            for unit in /etc/systemd/system/*.service; do
+                [ -f "$unit" ] || continue
+                uname=$(basename "$unit" .service)
+                case "$uname" in
+                    *getty*|*ssh*|*cron*|*systemd*|*dbus*|*networking*|*rsyslog*|*lxc*|*apparmor*|*apt*|*dpkg*|*fstrim*|*e2scrub*|*postfix*)
+                        continue
+                        ;;
+                esac
+                if systemctl is-active "$uname" >/dev/null 2>&1; then
+                    add_app "$uname"
+                fi
+            done
+        fi
+
+        echo "$found"
+    ' 2>/dev/null || true
+}
+
 header() {
     if command -v clear >/dev/null 2>&1; then
         clear
@@ -81,7 +191,6 @@ CONFIG_REASON="No existing configuration found"
 
 if [[ -f "${CONFIG_FILE}" ]]; then
     if bash -n "${CONFIG_FILE}" 2>/dev/null; then
-        # Load existing values in a subshell or current shell safely
         set -a
         # shellcheck disable=SC1090
         source "${CONFIG_FILE}" 2>/dev/null || true
@@ -151,7 +260,7 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Reboot Host After Update" "${REBOOT_HOST_AFTER_UPDATE}"
     printf " • %-24s : %s (%s)\n" "Email Error Alerts" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}"
     echo ""
-    read -rp "Keep and apply these existing settings? [Y/N]: " KEEP_CFG
+    read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
     if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
         USE_EXISTING_CONFIG="true"
         msg_ok "Existing configuration confirmed and retained!"
@@ -192,16 +301,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             hostname=$(pct config "$ctid" 2>/dev/null | awk '/^hostname:/ {print $2}')
             apps=""
             if [[ "$status" == "running" ]]; then
-                detected=$(pct exec "$ctid" -- /bin/sh -c '
-                    found=""
-                    if command -v docker >/dev/null 2>&1; then found="${found}Docker "; fi
-                    if [ -x /srv/homeassistant/bin/hass ]; then found="${found}HomeAssistant "; fi
-                    if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
-                    if systemctl is-active pihole-FTL >/dev/null 2>&1; then found="${found}Pi-hole "; fi
-                    if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
-                    if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
-                    echo "$found"
-                ' 2>/dev/null || true)
+                detected=$(detect_lxc_apps "$ctid")
                 apps="${detected:-Standard OS}"
             else
                 apps="(stopped)"
@@ -308,7 +408,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     echo -e "${BOLD}   ⚙️  Maintenance, Snapshots, Logs & Reboot Options${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
 
-    read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/N]: " ASK_SELF_UPDATE
+    read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/N, default: Y]: " ASK_SELF_UPDATE
     if [[ "${ASK_SELF_UPDATE:-Y}" =~ ^[JjYy]$ ]]; then
         SELF_UPDATE="true"
         msg_ok "Automatic script self-update enabled"
@@ -324,7 +424,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
     fi
 
-    read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/N]: " ASK_SNAP
+    read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/N, default: Y]: " ASK_SNAP
     if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
         CREATE_SNAPSHOTS="true"
         read -rp "How many 'pre-autoupdate' snapshots should be kept if an external backup storage exists? [${MAX_SNAPSHOTS:-3}]: " INPUT_MAX_SNAP
@@ -339,7 +439,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_info "Automatic pre-update snapshots disabled"
     fi
 
-    read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/N]: " ASK_CLEANUP
+    read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/N, default: Y]: " ASK_CLEANUP
     if [[ "${ASK_CLEANUP:-Y}" =~ ^[JjYy]$ ]]; then
         CLEANUP_CACHES="true"
         msg_ok "Comprehensive post-update disk cleanup enabled (Host, LXCs & VMs)"
@@ -352,7 +452,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     echo -e " ${INFO} Log retention options for ${LOG_FILE}:"
     echo "   1) Clear log before every update run (keep only latest run)"
     echo "   2) Keep log entries from the last X days"
-    read -rp "   Choose log retention mode [1-2, default 1]: " LOG_MODE
+    read -rp "   Choose log retention mode [1-2, default: 1]: " LOG_MODE
     if [[ "${LOG_MODE}" == "2" ]]; then
         read -rp "   How many days of logs should be kept? [14]: " INPUT_LOG_DAYS
         LOG_RETENTION_DAYS="${INPUT_LOG_DAYS:-14}"
@@ -366,7 +466,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     fi
 
     echo ""
-    read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/N]: " ASK_REBOOT
+    read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/N, default: Y]: " ASK_REBOOT
     if [[ "${ASK_REBOOT:-Y}" =~ ^[JjYy]$ ]]; then
         REBOOT_HOST_AFTER_UPDATE="true"
         msg_ok "Full Proxmox host reboot after update run enabled"
@@ -507,7 +607,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
                 continue
             fi
 
-            read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/N]: " DO_VM_TEST
+            read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/N, default: Y]: " DO_VM_TEST
             if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
                 msg_info "Rebooting VM ${vmid} for verification test"
                 qm stop "$vmid" >/dev/null
@@ -540,7 +640,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     NOTIFY_ON_ERROR="false"
     NOTIFY_EMAIL="${NOTIFY_EMAIL:-}"
 
-    read -rp "Do you want to configure email alerts when an update fails or reports warnings? [Y/N]: " SETUP_EMAIL
+    read -rp "Do you want to configure email alerts when an update fails or reports warnings? [Y/N, default: N]: " SETUP_EMAIL
     if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
         if ! command -v msmtp >/dev/null 2>&1; then
             msg_info "Installing msmtp and ca-certificates on Proxmox host"
@@ -654,7 +754,7 @@ EOF
                 "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
                 msg_ok "SMTP server accepted the test email!"
                 echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
-                read -rp "Did the test email arrive in your inbox? [Y/N]: " MAIL_ARRIVED
+                read -rp "Did the test email arrive in your inbox? [Y/N, default: Y]: " MAIL_ARRIVED
                 if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
                     NOTIFY_ON_ERROR="true"
                     rm -f /tmp/msmtp-test.log
@@ -671,7 +771,7 @@ EOF
             fi
 
             rm -f /tmp/msmtp-test.log
-            read -rp "Do you want to re-enter the SMTP settings and try again? [Y/N]: " RETRY_MAIL
+            read -rp "Do you want to re-enter the SMTP settings and try again? [Y/N, default: Y]: " RETRY_MAIL
             if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
                 NOTIFY_ON_ERROR="false"
                 msg_warn "Email alerting disabled due to unverified SMTP delivery."
@@ -747,7 +847,7 @@ fi
 if [[ "${USE_EXISTING_CONFIG}" == "true" && -f "${CRON_FILE}" ]]; then
     msg_ok "Existing weekly cronjob preserved (${CRON_FILE})"
 else
-    read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/N]: " ENABLE_CRON
+    read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/N, default: Y]: " ENABLE_CRON
     if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
         cat <<EOF > "${CRON_FILE}"
 SHELL=/bin/bash
@@ -782,7 +882,7 @@ echo ""
 # ---------------------------------------------------------------------------
 # 5. Prompt: Run full system update now?
 # ---------------------------------------------------------------------------
-read -rp "Would you like to run a full update of the entire system right now? [Y/N]: " RUN_NOW
+read -rp "Would you like to run a full update of the entire system right now? [Y/N, default: N]: " RUN_NOW
 if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then
     echo ""
     msg_info "Starting full system update (Proxmox Host, LXCs, Apps & selected VMs)"

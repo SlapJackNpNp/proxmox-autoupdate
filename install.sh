@@ -209,6 +209,16 @@ else
     msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
 fi
 
+# 2.0 Self-update of suite scripts
+read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/n]: " ASK_SELF_UPDATE
+if [[ "${ASK_SELF_UPDATE:-Y}" =~ ^[JjYy]$ ]]; then
+    SELF_UPDATE="true"
+    msg_ok "Automatic script self-update enabled (your config.env settings remain untouched)"
+else
+    SELF_UPDATE="false"
+    msg_info "Automatic script self-update disabled"
+fi
+
 # 2a. Snapshots & retention
 read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/n]: " ASK_SNAP
 if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
@@ -580,6 +590,9 @@ cat <<EOF > "${CONFIG_FILE}"
 
 # Friendly server identifier included in logs and email alerts
 SERVER_NAME="${SERVER_NAME}"
+
+# Automatically update scripts from GitHub before running updates (keeps config.env intact)
+SELF_UPDATE="${SELF_UPDATE}"
 
 # Email alerting settings (SMTP credentials are stored in /etc/msmtprc)
 NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"

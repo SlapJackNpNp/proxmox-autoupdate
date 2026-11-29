@@ -39,7 +39,7 @@ UPDATE_LXC_APPS="${UPDATE_LXC_APPS:-true}"
 UPDATE_VMS="${UPDATE_VMS:-true}"
 
 # ---------------------------------------------------------------------------
-# Self-Update Check (preserves config.env & /etc/msmtprc)
+# 1. Self-Update Check (preserves config.env & /etc/msmtprc)
 # ---------------------------------------------------------------------------
 if [[ "${SELF_UPDATE}" == "true" && ${SKIP_SELF_UPDATE} -eq 0 ]]; then
     TMP_UPD_DIR=$(mktemp -d /tmp/pve-selfupdate.XXXXXX)
@@ -84,7 +84,7 @@ if [[ "${SELF_UPDATE}" == "true" && ${SKIP_SELF_UPDATE} -eq 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Log Retention Policy
+# 2. Log Retention Policy
 # ---------------------------------------------------------------------------
 if [[ "${LOG_RETENTION_DAYS}" -le 0 ]] 2>/dev/null; then
     : > "${LOG_FILE}"
@@ -135,6 +135,9 @@ send_error_email() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# 3. Execute Update Modules
+# ---------------------------------------------------------------------------
 {
     echo "====================================================================="
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [${SERVER_NAME}] Starting full Proxmox auto-update run"
@@ -185,7 +188,7 @@ send_error_email() {
     echo "====================================================================="
 } 2>&1 | tee -a "${LOG_FILE}" "${RUN_LOG}"
 
-if grep -qiE "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${LOG_FILE}"; then
+if grep -qiE "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${RUN_LOG}"; then
     HAS_ERROR=1
 fi
 
@@ -193,6 +196,9 @@ if [[ "${HAS_ERROR}" -eq 1 ]]; then
     send_error_email
 fi
 
+# ---------------------------------------------------------------------------
+# 4. Optional Proxmox Host Reboot
+# ---------------------------------------------------------------------------
 if [[ "${REBOOT_HOST_AFTER_UPDATE}" == "true" ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [${SERVER_NAME}] Scheduling full Proxmox host reboot in 1 minute..." | tee -a "${LOG_FILE}"
     shutdown -r +1 "Proxmox Auto-Update completed – scheduled host reboot" >/dev/null 2>&1 || systemctl reboot

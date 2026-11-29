@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_RAW_URL="https://raw.githubusercontent.com/<DEIN-GITHUB-USER>/proxmox-autoupdate/main"
+REPO_RAW_URL="https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
 CRON_FILE="/etc/cron.d/proxmox-autoupdate"
 LOG_FILE="/var/log/proxmox-autoupdate.log"

@@ -98,6 +98,12 @@ fi
 
 echo ""
 read -rp "Which LXC CTIDs should be EXCLUDED from auto-updates? (space-separated, Enter = none): " EXCLUDED_CTIDS
+EXCLUDED_CTIDS=$(echo "${EXCLUDED_CTIDS}" | xargs)
+if [[ -n "${EXCLUDED_CTIDS}" ]]; then
+    msg_ok "Excluded LXC CTIDs confirmed: ${EXCLUDED_CTIDS}"
+else
+    msg_ok "No LXC containers excluded (all running LXCs will be updated)"
+fi
 
 echo ""
 echo -e "${BL}---------------------------------------------------------------------${CL}"
@@ -115,15 +121,22 @@ else
         ALL_VMIDS_ARRAY+=("$vmid")
         status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
         name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | grep -E "^agent:" || true)
+        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}' || true)
         if [[ "$status" != "running" ]]; then
             qga_state="VM stopped"
-        elif [[ -z "$agent_cfg" \vert{}\vert{} "$agent_cfg" =~ ^agent:[[:space:]]*0 ]]; then
-            qga_state="Disabled in Proxmox"
-        elif qm agent "$vmid" ping >/dev/null 2>&1; then
-            qga_state="Active & reachable"
         else
-            qga_state="Unreachable / missing"
+            case "${agent_cfg}" in
+                ""|0*)
+                    qga_state="Disabled in Proxmox"
+                    ;;
+                *)
+                    if qm agent "$vmid" ping >/dev/null 2>&1; then
+                        qga_state="Active & reachable"
+                    else
+                        qga_state="Unreachable / missing"
+                    fi
+                    ;;
+            esac
         fi
         printf " %-6s | %-10s | %-22s | %-25s\n" "$vmid" "$status" "${name:-unknown}" "$qga_state"
     done
@@ -131,6 +144,7 @@ fi
 
 echo ""
 read -rp "Which VMIDs should be ACTIVELY updated via auto-update? (space-separated, e.g., 106, Enter = none): " INCLUDED_VMIDS
+INCLUDED_VMIDS=$(echo "${INCLUDED_VMIDS}" | xargs)
 
 # Calculate EXCLUDED_VMIDS from all VMs minus INCLUDED_VMIDS
 EXCLUDED_VMIDS=""
@@ -148,6 +162,12 @@ for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
     fi
 done
 EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
+
+if [[ -n "${INCLUDED_VMIDS}" ]]; then
+    msg_ok "Included VMIDs confirmed: ${INCLUDED_VMIDS} (Excluded VMIDs:${EXCLUDED_VMIDS:-none})"
+else
+    msg_ok "No VMs selected for updates (Excluded VMIDs: ${EXCLUDED_VMIDS:-none})"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Configure & verify selected VMs
@@ -194,7 +214,124 @@ GScript
         msg_info "Checking configuration for VM ${vmid}"
 
         # 2a. Check & enable Proxmox VM option agent: 1
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | grep -E "^agent:" || true)
+        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}' || true)
         need_reboot=0
-        if [[ -z "$agent_cfg" \vert{}\vert{} "$agent_cfg" =~ ^agent:[[:space:]]*0 ]]; then
-            msg_warn "QEMU Guest Agent is disabled in Proxmox for VM ${vm
+        case "${agent_cfg}" in
+            ""|0*)
+                msg_warn "QEMU Guest Agent is disabled in Proxmox for VM ${vmid}. Enabling agent=1"
+                qm set "$vmid" --agent 1 >/dev/null
+                msg_ok "Proxmox option 'agent: 1' enabled (VM reboot required)"
+                need_reboot=1
+                ;;
+            *)
+                msg_ok "Proxmox option 'agent: 1' is active"
+                ;;
+        esac
+
+        status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
+        if [[ "$status" != "running" ]]; then
+            msg_info "Starting VM ${vmid} to perform guest setup"
+            qm start "$vmid" >/dev/null
+            need_reboot=0
+        elif [[ $need_reboot -eq 1 ]]; then
+            msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
+            qm stop "$vmid" >/dev/null && qm start "$vmid" >/dev/null
+        fi
+
+        # 2b. Wait for QGA ping
+        msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 45s)"
+        qga_ready=0
+        for _ in $(seq 1 15); do
+            if qm agent "$vmid" ping >/dev/null 2>&1; then
+                qga_ready=1
+                break
+            fi
+            sleep 3
+        done
+
+        if [[ $qga_ready -eq 0 ]]; then
+            msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS (e.g., 'sudo pacman -S qemu-guest-agent' or 'sudo apt install qemu-guest-agent')."
+            continue
+        fi
+        msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
+
+        # 2c. Inject Systemd override (Restart=always) & local update script into VM
+        msg_info "Installing local update script & systemd autostart in VM ${vmid}"
+        if qm guest exec "$vmid" -- /bin/bash -c "
+            mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
+            printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
+            systemctl daemon-reload
+            systemctl enable qemu-guest-agent >/dev/null 2>&1 || true
+            echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
+            chmod +x /usr/local/bin/pve-vm-update.sh
+        " >/dev/null 2>&1; then
+            msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
+        else
+            msg_err "Failed to write files into VM ${vmid}"
+            continue
+        fi
+
+        # 2d. Verify with a clean VM reboot & QGA re-check
+        read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
+        if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
+            msg_info "Rebooting VM ${vmid} for verification test"
+            qm stop "$vmid" >/dev/null && qm start "$vmid" >/dev/null
+            test_ok=0
+            for _ in $(seq 1 20); do
+                if qm agent "$vmid" ping >/dev/null 2>&1; then
+                    if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
+                        test_ok=1
+                        break
+                    fi
+                fi
+                sleep 3
+            done
+            if [[ $test_ok -eq 1 ]]; then
+                msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!"
+            else
+                msg_err "Verification failed: VM ${vmid} did not respond in time after reboot."
+            fi
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Save configuration & set up cronjob
+# ---------------------------------------------------------------------------
+echo ""
+msg_info "Writing configuration to ${CONFIG_FILE}"
+cat <<EOF > "${CONFIG_FILE}"
+# Proxmox Auto-Update Configuration
+# Generated on $(date '+%Y-%m-%d %H:%M:%S')
+
+# Container IDs to exclude completely from OS and app updates (space-separated)
+EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
+
+# VM IDs to exclude completely from updates (space-separated)
+EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
+
+# Actively managed VM IDs (informational reference)
+INCLUDED_VMIDS="${INCLUDED_VMIDS}"
+
+# Enable Proxmox VE host updates (true/false)
+UPDATE_HOST="true"
+
+# Enable silent OS updates inside LXC containers (true/false)
+UPDATE_LXC_OS="true"
+
+# Enable application updates inside LXC containers (true/false)
+UPDATE_LXC_APPS="true"
+
+# Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
+UPDATE_VMS="true"
+EOF
+msg_ok "Configuration saved (EXCLUDED_CTIDS='${EXCLUDED_CTIDS}', EXCLUDED_VMIDS='${EXCLUDED_VMIDS}')"
+
+read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
+if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
+    cat <<EOF > "${CRON_FILE}"
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh >>${LOG_FILE} 2>&1
+EOF
+    chmod 64

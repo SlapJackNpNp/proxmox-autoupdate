@@ -13,7 +13,7 @@ fi
 
 {
     echo "====================================================================="
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte vollständigen Proxmox Auto-Update-Durchlauf"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting full Proxmox auto-update run"
     echo "====================================================================="
 
     "${INSTALL_DIR}/update-host.sh"
@@ -22,6 +22,6 @@ fi
     "${INSTALL_DIR}/update-vms.sh"
 
     echo "====================================================================="
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Gesamter Durchlauf erfolgreich beendet"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Full update run completed successfully"
     echo "====================================================================="
 } 2>&1 | tee -a "${LOG_FILE}"

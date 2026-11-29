@@ -10,11 +10,24 @@ Includes **script self-updates**, **smart pre-update `vzdump` backups or snapsho
 
 ## Installation (Interactive One-Liner on the Proxmox Host)
 
-Run this command as `root` on any new or existing Proxmox VE host:
+Run this command as `root` on any new or existing Proxmox VE host to install the Script:
 
 ```bash
 curl -fsSL -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/SlapJackNpNp/proxmox-autoupdate/contents/install.sh" -o /tmp/install.sh && bash -n /tmp/install.sh && bash /tmp/install.sh && rm -f /tmp/install.sh
 ```
+
+To trigger the updates manually after install:
+
+```bash
+/opt/proxmox-autoupdate/run-all-updates.sh
+```
+
+Or without Updating them from Github first:
+
+```bash
+/opt/proxmox-autoupdate/run-all-updates.sh --no-self-update
+```
+
 
 ### Version Verification (`YYMMDD_X` + GitHub Commit) & What the Installer Does
 1. **Immediate Version Visibility:** The installer uses a `YYMMDD_X` version tag (e.g., `261129_4`) and queries the latest short commit SHA on `main` via the GitHub API so you can immediately see in the header and summary whether the latest version is running.

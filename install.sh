@@ -14,7 +14,7 @@ fi
 echo "=== Installiere Proxmox Auto-Update Suite ==="
 mkdir -p "$INSTALL_DIR"
 
-for script in update-host.sh update-lxcs.sh update-apps.sh run-all-updates.sh; do
+for script in update-host.sh update-lxcs.sh update-apps.sh update-vms.sh run-all-updates.sh; do
     echo "Lade $script herunter..."
     curl -fsSL "$REPO_RAW_URL/scripts/$script" -o "$INSTALL_DIR/$script"
     chmod +x "$INSTALL_DIR/$script"
@@ -23,14 +23,23 @@ done
 # Standard-Konfiguration anlegen, falls nicht vorhanden
 if [[ ! -f "$INSTALL_DIR/config.env" ]]; then
     cat << 'EOF' > "$INSTALL_DIR/config.env"
-# Exkludierte Container-IDs (durch Leerzeichen getrennt, z.B. "100 105")
-EXCLUDED_CTIDS=""
+# Exkludierte Container-IDs (Raute # entfernen zum Aktivieren, z.B. EXCLUDED_CTIDS="100 105")
+#EXCLUDED_CTIDS=""
+
+# Exkludierte VM-IDs (Raute # entfernen zum Aktivieren, z.B. EXCLUDED_VMIDS="200 205")
+#EXCLUDED_VMIDS=""
+
 # Host-Updates aktivieren (true/false)
 UPDATE_HOST="true"
-# LXC-Betriebssysteme aktualisieren (true/false)
+
+# LXC-Betriebssysteme aktualisieren via Community-Script (true/false)
 UPDATE_LXC_OS="true"
-# Community-Script Applikationen in LXCs aktualisieren (true/false)
+
+# Community-Script Applikationen in LXCs aktualisieren via Community-Script (true/false)
 UPDATE_LXC_APPS="true"
+
+# Laufende VMs (inkl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent aktualisieren (true/false)
+UPDATE_VMS="true"
 EOF
 fi
 

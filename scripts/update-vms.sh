@@ -10,7 +10,7 @@ fi
 
 EXCLUDED_VMIDS="${EXCLUDED_VMIDS:-}"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte VM-Updates über QEMU Guest Agent (inkl. CachyOS)..."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte VM-Updates über QEMU Guest Agent..."
 
 is_excluded() {
     local vmid="$1"
@@ -27,6 +27,7 @@ wait_for_qga() {
     local i
     for i in 1 2 3; do
         if qm agent "$vmid" ping >/dev/null 2>&1; then
+            sleep 1
             return 0
         fi
         sleep 2
@@ -55,50 +56,24 @@ for vmid in $VMIDS; do
 
     echo "-> Starte Update in VM $vmid über QEMU Guest Agent..."
 
-    # Startet das Update über systemd-run komplett entkoppelt im Gast (< 50 ms, verhindert 10s-Timeout)
-    EXEC_OUT=$(qm guest exec "$vmid" -- /bin/sh -c '
-        rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log
-        systemctl reset-failed pve-autoupdate.service 2>/dev/null || true
-        systemd-run --unit=pve-autoupdate /bin/sh -c "
-            if grep -qiE \"cachyos|arch\" /etc/os-release 2>/dev/null; then
-                echo \"Erkannt: CachyOS / Arch Linux\"
-                pacman -Syu --noconfirm
-            elif grep -qiE \"debian|ubuntu\" /etc/os-release 2>/dev/null; then
-                echo \"Erkannt: Debian / Ubuntu\"
-                export DEBIAN_FRONTEND=noninteractive
-                apt-get update -qq && apt-get upgrade -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" && apt-get autoremove -y -qq
-            elif grep -qiE \"fedora|rhel|rocky|almalinux\" /etc/os-release 2>/dev/null; then
-                echo \"Erkannt: Fedora / RHEL\"
-                dnf upgrade -y -q
-            else
-                echo \"Unbekanntes OS in VM – überspringe.\"
-            fi
-            echo \$? > /tmp/pve-vm-update.rc
-        " >/tmp/pve-vm-update.log 2>&1
-    ' 2>&1) || {
-        echo "WARNUNG: VM $vmid meldete einen Fehler beim Start ($EXEC_OUT). Überspringe."
+    qm guest exec "$vmid" -- /bin/sh -c 'if [ -x /usr/local/bin/pve-vm-update.sh ]; then /usr/local/bin/pve-vm-update.sh; else rm -f /tmp/pve-vm-update.rc; (apt-get update -qq && apt-get upgrade -y && echo 0 > /tmp/pve-vm-update.rc || echo 1 > /tmp/pve-vm-update.rc) </dev/null >/tmp/pve-vm-update.log 2>&1 & fi' >/dev/null 2>&1 || {
+        echo "WARNUNG: VM $vmid meldete einen Fehler beim Start. Überspringe."
         continue
     }
 
-    # Warten, bis /tmp/pve-vm-update.rc geschrieben wurde (max. 30 Minuten)
     TIMEOUT=1800
     ELAPSED=0
     while [[ $ELAPSED -lt $TIMEOUT ]]; do
-        CHECK_OUT=$(qm guest exec "$vmid" -- /bin/sh -c '
-            if [ -f /tmp/pve-vm-update.rc ]; then
-                RC=$(cat /tmp/pve-vm-update.rc)
-                echo "DONE:$RC"
-                cat /tmp/pve-vm-update.log
-                rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log
-            else
-                echo "RUNNING"
-            fi
-        ' 2>/dev/null || true)
+        sleep 5
+        ELAPSED=$((ELAPSED + 5))
 
-        if echo "$CHECK_OUT" | grep -q "DONE:"; then
-            OUTPUT=$(echo "$CHECK_OUT" | python3 -c 'import sys, json; d=json.load(sys.stdin); print(d.get("out-data","").strip())' 2>/dev/null || true)
-            EXIT_CODE=$(echo "$OUTPUT" | grep -oE '^DONE:[0-9]+' | cut -d: -f2 || echo "1")
-            echo "$OUTPUT" | sed '/^DONE:/d'
+        RC_JSON=$(qm guest exec "$vmid" -- /bin/cat /tmp/pve-vm-update.rc 2>/dev/null || true)
+        if echo "$RC_JSON" | grep -q '"exitcode" *: *0'; then
+            EXIT_CODE=$(echo "$RC_JSON" | python3 -c 'import sys, json; print(json.load(sys.stdin).get("out-data","1").strip())' 2>/dev/null || echo "1")
+            LOG_JSON=$(qm guest exec "$vmid" -- /bin/cat /tmp/pve-vm-update.log 2>/dev/null || true)
+            echo "$LOG_JSON" | python3 -c 'import sys, json; print(json.load(sys.stdin).get("out-data","").strip())' 2>/dev/null || true
+            qm guest exec "$vmid" -- /bin/rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log >/dev/null 2>&1 || true
+
             if [[ "$EXIT_CODE" == "0" ]]; then
                 echo "-> VM $vmid erfolgreich aktualisiert."
             else
@@ -106,9 +81,6 @@ for vmid in $VMIDS; do
             fi
             break
         fi
-
-        sleep 5
-        ELAPSED=$((ELAPSED + 5))
     done
 
     if [[ $ELAPSED -ge $TIMEOUT ]]; then

@@ -10,7 +10,7 @@ fi
 
 EXCLUDED_CTIDS="${EXCLUDED_CTIDS:-}"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte Silent-Updates für LXC-Container..."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting silent updates for LXC containers..."
 
 is_excluded() {
     local ctid="$1"
@@ -26,18 +26,18 @@ CTIDS=$(pct list | awk 'NR>1 {print $1}')
 
 for ctid in $CTIDS; do
     if is_excluded "$ctid"; then
-        echo "-> LXC $ctid ist exkludiert. Überspringe."
+        echo "-> LXC $ctid is excluded. Skipping."
         continue
     fi
 
     STATUS=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
     if [[ "$STATUS" != "running" ]]; then
-        echo "-> LXC $ctid ist gestoppt ($STATUS). Überspringe."
+        echo "-> LXC $ctid is stopped ($STATUS). Skipping."
         continue
     fi
 
     HOSTNAME=$(pct config "$ctid" 2>/dev/null | awk '/^hostname:/ {print $2}')
-    echo "-> Aktualisiere LXC $ctid (${HOSTNAME:-unbekannt})..."
+    echo "-> Updating LXC $ctid (${HOSTNAME:-unknown})..."
 
     if pct exec "$ctid" -- /bin/sh -c '
         if [ -f /etc/os-release ]; then
@@ -64,15 +64,15 @@ for ctid in $CTIDS; do
                 zypper --non-interactive refresh && zypper --non-interactive update
                 ;;
             *)
-                echo "Nicht unterstütztes OS (${ID:-unbekannt}) – überspringe."
+                echo "Unsupported OS (${ID:-unknown}) – skipping."
                 exit 0
                 ;;
         esac
     '; then
-        echo "-> LXC $ctid (${HOSTNAME:-unbekannt}) erfolgreich aktualisiert."
+        echo "-> LXC $ctid (${HOSTNAME:-unknown}) updated successfully."
     else
-        echo "WARNUNG: Update in LXC $ctid (${HOSTNAME:-unbekannt}) meldete einen Fehler."
+        echo "WARNING: Update in LXC $ctid (${HOSTNAME:-unknown}) reported an error."
     fi
 done
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] LXC-Updates abgeschlossen."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] LXC updates completed."

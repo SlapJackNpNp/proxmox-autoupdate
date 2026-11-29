@@ -21,14 +21,14 @@ CROSS="${RD}✖️${CL}"
 INFO="${BL}ℹ️${CL}"
 WARN="${YW}⚠️${CL}"
 
-msg_info() { echo -e " ${INFO} ${BL}$1...${CL}"; }
-msg_ok()   { echo -e " ${CM} ${GN}$1${CL}"; }
-msg_warn() { echo -e " ${WARN} ${YW}$1${CL}"; }
-msg_err()  { echo -e " ${CROSS} ${RD}$1${CL}"; }
+msg_info() { echo -e " ${INFO}${BL}$1...${CL}"; }
+msg_ok()   { echo -e " ${CM}${GN}$1${CL}"; }
+msg_warn() { echo -e " ${WARN}${YW}$1${CL}"; }
+msg_err()  { echo -e " ${CROSS}${RD}$1${CL}"; }
 
 is_valid_email() {
     local email="$1"
-    if [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+    if [[ "$email" =~ ^[A-Za-z0-9._\%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
         return 0
     fi
     return 1
@@ -166,7 +166,6 @@ echo ""
 read -rp "Which VMIDs should be ACTIVELY updated via auto-update? (space-separated, e.g., 102, Enter = none): " INCLUDED_VMIDS
 INCLUDED_VMIDS=$(echo "${INCLUDED_VMIDS}" | xargs)
 
-# Calculate EXCLUDED_VMIDS from all VMs minus INCLUDED_VMIDS
 EXCLUDED_VMIDS=""
 for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
     if [[ -z "$vmid" ]]; then
@@ -180,7 +179,7 @@ for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
         fi
     done
     if [[ $keep -eq 0 ]]; then
-        EXCLUDED_VMIDS="${EXCLUDED_VMIDS} ${vmid}"
+        EXCLUDED_VMIDS="${EXCLUDED_VMIDS}${vmid}"
     fi
 done
 EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
@@ -195,7 +194,78 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Configure & verify selected VMs
+# 2. Maintenance, Snapshots, Logs & Reboot Options
+# ---------------------------------------------------------------------------
+echo ""
+echo -e "${BL}---------------------------------------------------------------------${CL}"
+echo -e "${BOLD}   ⚙️  Maintenance, Snapshots, Logs & Reboot Options${CL}"
+echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+# Check for external backup storage (PBS, NFS, CIFS, GlusterFS)
+EXT_BACKUP_STORAGES=$(pvesm status --content backup 2>/dev/null | awk 'NR>1 && $3=="active" && ($2=="pbs" || $2=="nfs" || $2=="cifs" || $2=="glusterfs") {print $1 " (" $2 ")"}' | xargs || true)
+if [[ -n "${EXT_BACKUP_STORAGES}" ]]; then
+    msg_ok "External backup storage detected: ${EXT_BACKUP_STORAGES}"
+else
+    msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
+fi
+
+# 2a. Snapshots & retention
+read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/n]: " ASK_SNAP
+if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
+    CREATE_SNAPSHOTS="true"
+    read -rp "How many 'pre-autoupdate' snapshots should be kept if an external backup storage exists? [3]: " MAX_SNAPSHOTS
+    MAX_SNAPSHOTS="${MAX_SNAPSHOTS:-3}"
+    if ! [[ "${MAX_SNAPSHOTS}" =~ ^[1-9][0-9]*$ ]]; then
+        MAX_SNAPSHOTS=3
+    fi
+    msg_ok "Pre-update snapshots enabled (keep last ${MAX_SNAPSHOTS} if external backup exists; auto-delete after successful update if local-only)"
+else
+    CREATE_SNAPSHOTS="false"
+    MAX_SNAPSHOTS="0"
+    msg_info "Automatic pre-update snapshots disabled"
+fi
+
+# 2b. Cache, journal & orphan package cleanup
+read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/n]: " ASK_CLEANUP
+if [[ "${ASK_CLEANUP:-Y}" =~ ^[JjYy]$ ]]; then
+    CLEANUP_CACHES="true"
+    msg_ok "Comprehensive post-update disk cleanup enabled (Host, LXCs & VMs)"
+else
+    CLEANUP_CACHES="false"
+    msg_info "Post-update disk cleanup disabled"
+fi
+
+# 2c. Log retention policy
+echo ""
+echo -e " ${INFO} Log retention options for${LOG_FILE}:"
+echo "   1) Clear log before every update run (keep only latest run)"
+echo "   2) Keep log entries from the last X days"
+read -rp "   Choose log retention mode [1-2, default 1]: " LOG_MODE
+if [[ "${LOG_MODE}" == "2" ]]; then
+    read -rp "   How many days of logs should be kept? [14]: " LOG_RETENTION_DAYS
+    LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-14}"
+    if ! [[ "${LOG_RETENTION_DAYS}" =~ ^[1-9][0-9]*$ ]]; then
+        LOG_RETENTION_DAYS=14
+    fi
+    msg_ok "Log retention set to keep the last ${LOG_RETENTION_DAYS} days"
+else
+    LOG_RETENTION_DAYS="0"
+    msg_ok "Log will be cleared before every update run"
+fi
+
+# 2d. Host reboot after update
+echo ""
+read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/n]: " ASK_REBOOT
+if [[ "${ASK_REBOOT:-Y}" =~ ^[JjYy]$ ]]; then
+    REBOOT_HOST_AFTER_UPDATE="true"
+    msg_ok "Full Proxmox host reboot after update run enabled"
+else
+    REBOOT_HOST_AFTER_UPDATE="false"
+    msg_info "Automatic Proxmox host reboot disabled"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Configure & verify selected VMs
 # ---------------------------------------------------------------------------
 if [[ -n "${INCLUDED_VMIDS}" ]]; then
     echo ""
@@ -205,10 +275,61 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
 
     GUEST_SCRIPT_B64=$(printf '%s\n' \
         '#!/usr/bin/env bash' \
+        'CLEANUP="${1:-true}"' \
         'exec </dev/null >/dev/null 2>&1' \
         'rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log' \
         'systemctl reset-failed pve-autoupdate.service 2>/dev/null' \
-        'systemd-run --no-block --unit=pve-autoupdate /bin/bash -c '\''if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then echo "Detected: CachyOS / Arch Linux" >/tmp/pve-vm-update.log 2>&1; pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1; echo $? > /tmp/pve-vm-update.rc; elif grep -qiE "debian|ubuntu" /etc/os-release 2>/dev/null; then echo "Detected: Debian / Ubuntu" >/tmp/pve-vm-update.log 2>&1; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1 && apt-get autoremove -y -qq >>/tmp/pve-vm-update.log 2>&1; echo $? > /tmp/pve-vm-update.rc; elif grep -qiE "fedora|rhel|rocky|almalinux" /etc/os-release 2>/dev/null; then echo "Detected: Fedora / RHEL" >/tmp/pve-vm-update.log 2>&1; dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1; echo $? > /tmp/pve-vm-update.rc; else echo "Unsupported OS in VM – skipping." >/tmp/pve-vm-update.log 2>&1; echo 0 > /tmp/pve-vm-update.rc; fi'\''' \
+        'systemd-run --no-block --unit=pve-autoupdate /bin/bash -c "
+            cleanup_common() {
+                if command -v journalctl >/dev/null 2>&1; then
+                    journalctl --vacuum-time=7d >>/tmp/pve-vm-update.log 2>&1 || true
+                fi
+                if command -v docker >/dev/null 2>&1; then
+                    docker image prune -af >>/tmp/pve-vm-update.log 2>&1 || true
+                    docker builder prune -af >>/tmp/pve-vm-update.log 2>&1 || true
+                fi
+            }
+            if grep -qiE \"cachyos|arch\" /etc/os-release 2>/dev/null; then
+                echo \"Detected: CachyOS / Arch Linux\" >/tmp/pve-vm-update.log 2>&1
+                pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1
+                rc=\$?
+                if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
+                    if command -v paccache >/dev/null 2>&1; then
+                        paccache -rk1 >>/tmp/pve-vm-update.log 2>&1 || true
+                    else
+                        yes | pacman -Sc >>/tmp/pve-vm-update.log 2>&1 || true
+                    fi
+                    cleanup_common
+                fi
+                echo \$rc > /tmp/pve-vm-update.rc
+            elif grep -qiE \"debian|ubuntu\" /etc/os-release 2>/dev/null; then
+                echo \"Detected: Debian / Ubuntu\" >/tmp/pve-vm-update.log 2>&1
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && \
+                apt-get -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1
+                rc=\$?
+                if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
+                    apt-get autoremove --purge -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
+                    apt-get autoclean -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
+                    apt-get clean >>/tmp/pve-vm-update.log 2>&1 || true
+                    cleanup_common
+                fi
+                echo \$rc > /tmp/pve-vm-update.rc
+            elif grep -qiE \"fedora|rhel|rocky|almalinux\" /etc/os-release 2>/dev/null; then
+                echo \"Detected: Fedora / RHEL\" >/tmp/pve-vm-update.log 2>&1
+                dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1
+                rc=\$?
+                if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
+                    dnf autoremove -y -q >>/tmp/pve-vm-update.log 2>&1 || true
+                    dnf clean all -q >>/tmp/pve-vm-update.log 2>&1 || true
+                    cleanup_common
+                fi
+                echo \$rc > /tmp/pve-vm-update.rc
+            else
+                echo \"Unsupported OS in VM – skipping.\" >/tmp/pve-vm-update.log 2>&1
+                echo 0 > /tmp/pve-vm-update.rc
+            fi
+        "' \
         'exit 0' | base64 -w 0)
 
     for vmid in ${INCLUDED_VMIDS}; do
@@ -296,7 +417,7 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Email Error Notification Setup & Verification (msmtp)
+# 4. Email Error Notification Setup & Verification (msmtp)
 # ---------------------------------------------------------------------------
 echo ""
 echo -e "${BL}---------------------------------------------------------------------${CL}"
@@ -318,7 +439,6 @@ if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
 
     while true; do
         echo ""
-        # 3a. Validate recipient email address
         while true; do
             read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
             NOTIFY_EMAIL=$(echo "${NOTIFY_EMAIL}" | xargs)
@@ -330,7 +450,6 @@ if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
             fi
         done
 
-        # 3b. Select SMTP provider preset or manual entry
         echo ""
         echo -e " ${INFO} Select your outgoing SMTP email provider:"
         echo "   1) Gmail / Google Workspace  (smtp.gmail.com, Port 587)"
@@ -418,113 +537,4 @@ EOF
         echo ""
         msg_info "Sending test email to ${NOTIFY_EMAIL}"
         TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
-        if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
-            "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
-            msg_ok "SMTP server accepted the test email!"
-            echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
-            read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
-            if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
-                NOTIFY_ON_ERROR="true"
-                rm -f /tmp/msmtp-test.log
-                msg_ok "Email delivery verified and enabled for server '${SERVER_NAME}'!"
-                break
-            else
-                msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or settings)."
-            fi
-        else
-            msg_err "Failed to send test email via SMTP!"
-            echo -e "${YW}--- Last SMTP Debug Output (/tmp/msmtp-test.log) ---${CL}"
-            tail -n 12 /tmp/msmtp-test.log || true
-            echo -e "${YW}----------------------------------------------------${CL}"
-        fi
-
-        rm -f /tmp/msmtp-test.log
-        read -rp "Do you want to re-enter the SMTP settings and try again? [Y/n]: " RETRY_MAIL
-        if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
-            NOTIFY_ON_ERROR="false"
-            msg_warn "Email alerting disabled due to unverified SMTP delivery."
-            break
-        fi
-    done
-else
-    msg_info "Email notifications skipped."
-fi
-
-
-# ---------------------------------------------------------------------------
-# 4. Save configuration & set up cronjob
-# ---------------------------------------------------------------------------
-echo ""
-msg_info "Writing configuration to ${CONFIG_FILE}"
-cat <<EOF > "${CONFIG_FILE}"
-# Proxmox Auto-Update Configuration
-# Generated on $(date '+%Y-%m-%d %H:%M:%S')
-
-# Friendly server identifier included in logs and email alerts
-SERVER_NAME="${SERVER_NAME}"
-
-# Email alerting settings (SMTP credentials are stored in /etc/msmtprc)
-NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"
-NOTIFY_EMAIL="${NOTIFY_EMAIL}"
-
-# Container IDs to exclude completely from OS and app updates (space-separated)
-EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
-
-# VM IDs to exclude completely from updates (space-separated)
-EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
-
-# Actively managed VM IDs (informational reference)
-INCLUDED_VMIDS="${INCLUDED_VMIDS}"
-
-# Enable Proxmox VE host updates (true/false)
-UPDATE_HOST="true"
-
-# Enable silent OS updates inside LXC containers (true/false)
-UPDATE_LXC_OS="true"
-
-# Enable application updates inside LXC containers (true/false)
-UPDATE_LXC_APPS="true"
-
-# Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
-UPDATE_VMS="true"
-EOF
-msg_ok "Configuration saved (SERVER_NAME='${SERVER_NAME}', EXCLUDED_CTIDS='${EXCLUDED_CTIDS}', EXCLUDED_VMIDS='${EXCLUDED_VMIDS}')"
-
-read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
-if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
-    cat <<EOF > "${CRON_FILE}"
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh >> ${LOG_FILE} 2>&1
-EOF
-    chmod 644 "${CRON_FILE}"
-    msg_ok "Cronjob configured (${CRON_FILE})"
-else
-    rm -f "${CRON_FILE}"
-    msg_warn "Cronjob was not enabled."
-fi
-
-echo ""
-echo -e "${BL}=====================================================================${CL}"
-echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}"
-echo -e "${BL}=====================================================================${CL}"
-echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
-echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
-echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
-echo -e " • Email Alerts      : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled})${CL}"
-echo -e " • Log File          : ${BOLD}${LOG_FILE}${CL}"
-echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
-echo ""
-
-# ---------------------------------------------------------------------------
-# 5. Prompt: Run full system update now?
-# ---------------------------------------------------------------------------
-read -rp "Would you like to run a full update of the entire system right now? [y/N]: " RUN_NOW
-if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then
-    echo ""
-    msg_info "Starting full system update (Proxmox Host, LXCs, Apps & selected VMs)"
-    "${INSTALL_DIR}/run-all-updates.sh"
-    msg_ok "Full system update completed!"
-else
-    msg_info "All set. You can trigger the update anytime via '${INSTALL_DIR}/run-all-updates.sh'."
-fi
+        if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error

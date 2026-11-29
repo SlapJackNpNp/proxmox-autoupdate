@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="v2.5.0"
+SCRIPT_VERSION="261129_1"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -290,6 +290,7 @@ if [[ -f "${CONFIG_FILE}" ]]; then
             "SERVER_NAME"
             "SELF_UPDATE"
             "NOTIFY_ON_ERROR"
+            "NOTIFY_MODE"
             "MIN_FREE_DISK_MB"
             "LOG_RETENTION_DAYS"
             "CREATE_VZDUMP"
@@ -353,7 +354,7 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s days (0 = clear before run)\n" "Log Retention" "${LOG_RETENTION_DAYS}"
     printf " • %-24s : %s MB\n" "Min. Free Disk Space" "${MIN_FREE_DISK_MB}"
     printf " • %-24s : %s\n" "Reboot Host After Update" "${REBOOT_HOST_AFTER_UPDATE}"
-    printf " • %-24s : %s (%s)\n" "Email Error Alerts" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}"
+    printf " • %-24s : %s (%s | Mode: %s)\n" "Email Notifications" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}" "${NOTIFY_MODE}"
     echo ""
     read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
     if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
@@ -570,12 +571,12 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     fi
 
     if [[ -n "${BACKUP_STORAGE_ID}" ]]; then
-        read -rp "Run a full vzdump backup to '${BACKUP_STORAGE_ID}' before updating each LXC/VM? [Y/N, default: Y]: " ASK_VZDUMP
+        read -rp "Run a silent vzdump backup to '${BACKUP_STORAGE_ID}' before updating each LXC/VM? [Y/N, default: Y]: " ASK_VZDUMP
         if [[ "${ASK_VZDUMP:-Y}" =~ ^[JjYy]$ ]]; then
             CREATE_VZDUMP="true"
             CREATE_SNAPSHOTS="false"
             MAX_SNAPSHOTS="${DETECTED_KEEP_LAST:-3}"
-            msg_ok "Pre-update vzdump backup to '${BACKUP_STORAGE_ID}' enabled"
+            msg_ok "Pre-update vzdump backup to '${BACKUP_STORAGE_ID}' enabled (vzdump emails suppressed)"
         else
             CREATE_VZDUMP="false"
             read -rp "Create local 'pre-autoupdate' snapshots instead? [Y/N, default: Y]: " ASK_SNAP
@@ -798,18 +799,32 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     fi
 
     # -----------------------------------------------------------------------
-    # 3f. Email Error Notification Setup & Verification (msmtp)
+    # 3f. Email Notification Setup & Verification (SMTP / msmtp)
     # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
-    echo -e "${BOLD}   📧 Email Alerting on Update Errors (SMTP / msmtp)${CL}"
+    echo -e "${BOLD}   📧 Email Notifications (SMTP / msmtp)${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
 
     NOTIFY_ON_ERROR="false"
+    NOTIFY_MODE="errors"
     NOTIFY_EMAIL="${NOTIFY_EMAIL:-}"
 
-    read -rp "Do you want to configure email alerts when an update fails or reports warnings? [Y/N, default: N]: " SETUP_EMAIL
+    read -rp "Do you want to configure email notifications for update runs? [Y/N, default: N]: " SETUP_EMAIL
     if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
+        echo ""
+        echo -e " ${INFO} When should an email summary be sent?"
+        echo "   1) Only when errors or warnings occur (default)"
+        echo "   2) Always after every update run (both on success AND on errors/warnings)"
+        read -rp "   Choose notification mode [1-2, default: 1]: " MAIL_MODE_CHOICE
+        if [[ "${MAIL_MODE_CHOICE}" == "2" ]]; then
+            NOTIFY_MODE="always"
+            msg_ok "Notification mode: Always send summary email (success & errors)"
+        else
+            NOTIFY_MODE="errors"
+            msg_ok "Notification mode: Only send email on errors or warnings"
+        fi
+
         if ! command -v msmtp >/dev/null 2>&1; then
             msg_info "Installing msmtp and ca-certificates on Proxmox host"
             DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq msmtp msmtp-mta ca-certificates
@@ -918,8 +933,8 @@ EOF
             echo ""
             msg_info "Sending test email to ${NOTIFY_EMAIL}"
             TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
-            if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
-                "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
+            if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nNotify Mode : %s\nTimestamp   : %s\n\nIf you can read this message, notifications are working properly!\n" \
+                "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${NOTIFY_MODE}" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
                 msg_ok "SMTP server accepted the test email!"
                 echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
                 read -rp "Did the test email arrive in your inbox? [Y/N, default: Y]: " MAIL_ARRIVED
@@ -962,8 +977,9 @@ EOF
 # Friendly server identifier included in logs and email alerts
 SERVER_NAME="${SERVER_NAME}"
 
-# Email alerting settings (SMTP credentials are stored in /etc/msmtprc)
+# Email notification settings (SMTP credentials are stored in /etc/msmtprc)
 NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"
+NOTIFY_MODE="${NOTIFY_MODE}"
 NOTIFY_EMAIL="${NOTIFY_EMAIL}"
 
 # Automatically update scripts from GitHub before running updates (keeps config.env intact)
@@ -1058,7 +1074,7 @@ echo -e " • Pre-Snapshots     : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOT
 echo -e " • Disk Cleanup      : ${BOLD}${CLEANUP_CACHES}${CL}"
 echo -e " • Log Retention     : ${BOLD}${LOG_RETENTION_DAYS} days (0 = clear before run)${CL}"
 echo -e " • Host Reboot After : ${BOLD}${REBOOT_HOST_AFTER_UPDATE}${CL}"
-echo -e " • Email Alerts      : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled})${CL}"
+echo -e " • Email Alerts      : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled} | Mode: ${NOTIFY_MODE})${CL}"
 echo -e " • Log File          : ${BOLD}${LOG_FILE}${CL}"
 echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
 echo ""

@@ -10,7 +10,7 @@ fi
 
 EXCLUDED_CTIDS="${EXCLUDED_CTIDS:-}"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte App-Updates in laufenden LXC-Containern..."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting application updates in running LXC containers..."
 
 is_excluded() {
     local ctid="$1"
@@ -26,7 +26,7 @@ CTIDS=$(pct list | awk 'NR>1 {print $1}')
 
 for ctid in $CTIDS; do
     if is_excluded "$ctid"; then
-        echo "-> LXC $ctid ist exkludiert. Überspringe App-Prüfung."
+        echo "-> LXC $ctid is excluded. Skipping application check."
         continue
     fi
 
@@ -38,9 +38,9 @@ for ctid in $CTIDS; do
     HOSTNAME=$(pct config "$ctid" 2>/dev/null | awk '/^hostname:/ {print $2}')
 
     pct exec "$ctid" -- /bin/sh -c '
-        # 1. Docker & Docker Compose Stacks aktualisieren
+        # 1. Update Docker & Docker Compose stacks
         if command -v docker >/dev/null 2>&1; then
-            echo "   [LXC '"$ctid"' - '"${HOSTNAME:-unbekannt}"'] Docker erkannt – aktualisiere Images..."
+            echo "   [LXC '"$ctid"' - '"${HOSTNAME:-unknown}"'] Docker detected – updating images..."
             docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>" | xargs -r -n1 docker pull >/dev/null 2>&1 || true
             for dir in /opt/* /srv/* /root/* /home/*/*; do
                 if [ -f "$dir/docker-compose.yml" ] || [ -f "$dir/compose.yml" ]; then
@@ -52,16 +52,16 @@ for ctid in $CTIDS; do
 
         # 2. Home Assistant Core (Python venv)
         if [ -x /srv/homeassistant/bin/pip ]; then
-            echo "   [LXC '"$ctid"' - '"${HOSTNAME:-unbekannt}"'] Home Assistant Core erkannt – aktualisiere..."
+            echo "   [LXC '"$ctid"' - '"${HOSTNAME:-unknown}"'] Home Assistant Core detected – updating..."
             su - homeassistant -s /bin/bash -c "/srv/homeassistant/bin/pip install --upgrade homeassistant" >/dev/null 2>&1 && systemctl restart home-assistant@homeassistant >/dev/null 2>&1 || true
         fi
 
         # 3. Pi-hole
         if command -v pihole >/dev/null 2>&1; then
-            echo "   [LXC '"$ctid"' - '"${HOSTNAME:-unbekannt}"'] Pi-hole erkannt – aktualisiere..."
+            echo "   [LXC '"$ctid"' - '"${HOSTNAME:-unknown}"'] Pi-hole detected – updating..."
             pihole -up >/dev/null 2>&1 || true
         fi
     ' 2>/dev/null || true
 done
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] App-Updates abgeschlossen."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Application updates completed."

@@ -26,7 +26,9 @@ msg_warn() { echo -e " ${WARN}${YW}$1${CL}"; }
 msg_err()  { echo -e " ${CROSS}${RD}$1${CL}"; }
 
 header() {
-    clear 2>/dev/null || true
+    if command -v clear >/dev/null 2>&1; then
+        clear
+    fi
     echo -e "${BL}=====================================================================${CL}"
     echo -e "${BOLD}   🚀 Proxmox VE Auto-Update Suite – Interactive Installer${CL}"
     echo -e "${BL}=====================================================================${CL}"
@@ -57,7 +59,7 @@ SCRIPTS=(
 
 for script in "${SCRIPTS[@]}"; do
     msg_info "Downloading ${script}"
-    curl -fsSL "${REPO_RAW}/scripts/${script}?nocache=$(date +%s)" -o "${INSTALL_DIR}/${script}"
+    curl -fsSL -H "Cache-Control: no-cache" "${REPO_RAW}/scripts/${script}?nocache=$(date +%s)" -o "${INSTALL_DIR}/${script}"
     chmod +x "${INSTALL_DIR}/${script}"
     msg_ok "${script} installed"
 done
@@ -80,14 +82,14 @@ else
         if [[ "$status" == "running" ]]; then
             detected=$(pct exec "$ctid" -- /bin/sh -c '
                 found=""
-                command -v docker >/dev/null 2>&1 && found="${found}Docker "
-                if [ -d /srv/homeassistant ] || pgrep -f "[h]omeassistant" >/dev/null 2>&1; then found="${found}HomeAssistant "; fi
-                if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
-                systemctl is-active pihole-FTL >/dev/null 2>&1 && found="${found}Pi-hole "
-                if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
-                if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
+                if command -v docker >/dev/null 2>&1; then found="${found}Docker "; fi
+                if [ -d /srv/homeassistant ]; then found="${found}HomeAssistant "; elif pgrep -f "[h]omeassistant" >/dev/null 2>&1; then found="${found}HomeAssistant "; fi
+                if [ -f /var/www/nextcloud/occ ]; then found="${found}Nextcloud "; elif [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
+                if systemctl is-active pihole-FTL >/dev/null 2>&1; then found="${found}Pi-hole "; fi
+                if command -v evcc >/dev/null 2>&1; then found="${found}evcc "; elif systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
+                if [ -d /opt/AdGuardHome ]; then found="${found}AdGuardHome "; elif systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
                 echo "$found"
-            ' 2>/dev/null || true)
+            ' 2>/dev/null)
             apps="${detected:-Standard OS}"
         else
             apps="(stopped)"
@@ -121,7 +123,7 @@ else
         ALL_VMIDS_ARRAY+=("$vmid")
         status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
         name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}' || true)
+        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
         if [[ "$status" != "running" ]]; then
             qga_state="VM stopped"
         else
@@ -149,7 +151,9 @@ INCLUDED_VMIDS=$(echo "${INCLUDED_VMIDS}" | xargs)
 # Calculate EXCLUDED_VMIDS from all VMs minus INCLUDED_VMIDS
 EXCLUDED_VMIDS=""
 for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
-    [[ -z "$vmid" ]] && continue
+    if [[ -z "$vmid" ]]; then
+        continue
+    fi
     keep=0
     for inc in $INCLUDED_VMIDS; do
         if [[ "$vmid" == "$inc" ]]; then
@@ -178,12 +182,11 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
     echo -e "${BOLD}   🔧 Configuration & Verification of Selected VMs${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
 
-    # Base64 payload for the local guest update script (/usr/local/bin/pve-vm-update.sh)
     GUEST_SCRIPT_B64=$(cat <<'GScript' | base64 -w 0
 #!/usr/bin/env bash
 exec </dev/null >/dev/null 2>&1
 rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log
-systemctl reset-failed pve-autoupdate.service 2>/dev/null || true
+systemctl reset-failed pve-autoupdate.service 2>/dev/null
 systemd-run --no-block --unit=pve-autoupdate /bin/bash -c '
     if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then
         echo "Detected: CachyOS / Arch Linux" >/tmp/pve-vm-update.log 2>&1
@@ -213,8 +216,7 @@ GScript
         echo ""
         msg_info "Checking configuration for VM ${vmid}"
 
-        # 2a. Check & enable Proxmox VM option agent: 1
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}' || true)
+        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
         need_reboot=0
         case "${agent_cfg}" in
             ""|0*)
@@ -235,103 +237,12 @@ GScript
             need_reboot=0
         elif [[ $need_reboot -eq 1 ]]; then
             msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
-            qm stop "$vmid" >/dev/null && qm start "$vmid" >/dev/null
+            qm stop "$vmid" >/dev/null
+            qm start "$vmid" >/dev/null
         fi
 
-        # 2b. Wait for QGA ping
         msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 45s)"
         qga_ready=0
         for _ in $(seq 1 15); do
             if qm agent "$vmid" ping >/dev/null 2>&1; then
-                qga_ready=1
-                break
-            fi
-            sleep 3
-        done
-
-        if [[ $qga_ready -eq 0 ]]; then
-            msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS (e.g., 'sudo pacman -S qemu-guest-agent' or 'sudo apt install qemu-guest-agent')."
-            continue
-        fi
-        msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
-
-        # 2c. Inject Systemd override (Restart=always) & local update script into VM
-        msg_info "Installing local update script & systemd autostart in VM ${vmid}"
-        if qm guest exec "$vmid" -- /bin/bash -c "
-            mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
-            printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
-            systemctl daemon-reload
-            systemctl enable qemu-guest-agent >/dev/null 2>&1 || true
-            echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
-            chmod +x /usr/local/bin/pve-vm-update.sh
-        " >/dev/null 2>&1; then
-            msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
-        else
-            msg_err "Failed to write files into VM ${vmid}"
-            continue
-        fi
-
-        # 2d. Verify with a clean VM reboot & QGA re-check
-        read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
-        if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
-            msg_info "Rebooting VM ${vmid} for verification test"
-            qm stop "$vmid" >/dev/null && qm start "$vmid" >/dev/null
-            test_ok=0
-            for _ in $(seq 1 20); do
-                if qm agent "$vmid" ping >/dev/null 2>&1; then
-                    if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
-                        test_ok=1
-                        break
-                    fi
-                fi
-                sleep 3
-            done
-            if [[ $test_ok -eq 1 ]]; then
-                msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!"
-            else
-                msg_err "Verification failed: VM ${vmid} did not respond in time after reboot."
-            fi
-        fi
-    done
-fi
-
-# ---------------------------------------------------------------------------
-# 3. Save configuration & set up cronjob
-# ---------------------------------------------------------------------------
-echo ""
-msg_info "Writing configuration to ${CONFIG_FILE}"
-cat <<EOF > "${CONFIG_FILE}"
-# Proxmox Auto-Update Configuration
-# Generated on $(date '+%Y-%m-%d %H:%M:%S')
-
-# Container IDs to exclude completely from OS and app updates (space-separated)
-EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
-
-# VM IDs to exclude completely from updates (space-separated)
-EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
-
-# Actively managed VM IDs (informational reference)
-INCLUDED_VMIDS="${INCLUDED_VMIDS}"
-
-# Enable Proxmox VE host updates (true/false)
-UPDATE_HOST="true"
-
-# Enable silent OS updates inside LXC containers (true/false)
-UPDATE_LXC_OS="true"
-
-# Enable application updates inside LXC containers (true/false)
-UPDATE_LXC_APPS="true"
-
-# Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
-UPDATE_VMS="true"
-EOF
-msg_ok "Configuration saved (EXCLUDED_CTIDS='${EXCLUDED_CTIDS}', EXCLUDED_VMIDS='${EXCLUDED_VMIDS}')"
-
-read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
-if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
-    cat <<EOF > "${CRON_FILE}"
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh >>${LOG_FILE} 2>&1
-EOF
-    chmod 64
+                q

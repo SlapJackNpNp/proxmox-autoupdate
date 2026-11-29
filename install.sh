@@ -20,10 +20,10 @@ CROSS="${RD}✖️${CL}"
 INFO="${BL}ℹ️${CL}"
 WARN="${YW}⚠️${CL}"
 
-msg_info() { echo -e " ${INFO}${BL}$1...${CL}"; }
-msg_ok()   { echo -e " ${CM}${GN}$1${CL}"; }
-msg_warn() { echo -e " ${WARN}${YW}$1${CL}"; }
-msg_err()  { echo -e " ${CROSS}${RD}$1${CL}"; }
+msg_info() { echo -e " ${INFO} ${BL}$1...${CL}"; }
+msg_ok()   { echo -e " ${CM} ${GN}$1${CL}"; }
+msg_warn() { echo -e " ${WARN} ${YW}$1${CL}"; }
+msg_err()  { echo -e " ${CROSS} ${RD}$1${CL}"; }
 
 header() {
     if command -v clear >/dev/null 2>&1; then
@@ -83,13 +83,13 @@ else
             detected=$(pct exec "$ctid" -- /bin/sh -c '
                 found=""
                 if command -v docker >/dev/null 2>&1; then found="${found}Docker "; fi
-                if [ -d /srv/homeassistant ]; then found="${found}HomeAssistant "; elif pgrep -f "[h]omeassistant" >/dev/null 2>&1; then found="${found}HomeAssistant "; fi
-                if [ -f /var/www/nextcloud/occ ]; then found="${found}Nextcloud "; elif [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
+                if [ -x /srv/homeassistant/bin/hass ]; then found="${found}HomeAssistant "; fi
+                if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
                 if systemctl is-active pihole-FTL >/dev/null 2>&1; then found="${found}Pi-hole "; fi
-                if command -v evcc >/dev/null 2>&1; then found="${found}evcc "; elif systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
-                if [ -d /opt/AdGuardHome ]; then found="${found}AdGuardHome "; elif systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
+                if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
+                if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
                 echo "$found"
-            ' 2>/dev/null)
+            ' 2>/dev/null || true)
             apps="${detected:-Standard OS}"
         else
             apps="(stopped)"
@@ -102,7 +102,7 @@ echo ""
 read -rp "Which LXC CTIDs should be EXCLUDED from auto-updates? (space-separated, Enter = none): " EXCLUDED_CTIDS
 EXCLUDED_CTIDS=$(echo "${EXCLUDED_CTIDS}" | xargs)
 if [[ -n "${EXCLUDED_CTIDS}" ]]; then
-    msg_ok "Excluded LXC CTIDs confirmed: ${EXCLUDED_CTIDS}"
+    msg_ok "Excluded LXC CTIDs (will be skipped): ${EXCLUDED_CTIDS}"
 else
     msg_ok "No LXC containers excluded (all running LXCs will be updated)"
 fi
@@ -145,7 +145,7 @@ else
 fi
 
 echo ""
-read -rp "Which VMIDs should be ACTIVELY updated via auto-update? (space-separated, e.g., 106, Enter = none): " INCLUDED_VMIDS
+read -rp "Which VMIDs should be ACTIVELY updated via auto-update? (space-separated, e.g., 102, Enter = none): " INCLUDED_VMIDS
 INCLUDED_VMIDS=$(echo "${INCLUDED_VMIDS}" | xargs)
 
 # Calculate EXCLUDED_VMIDS from all VMs minus INCLUDED_VMIDS
@@ -162,15 +162,18 @@ for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
         fi
     done
     if [[ $keep -eq 0 ]]; then
-        EXCLUDED_VMIDS="${EXCLUDED_VMIDS}${vmid}"
+        EXCLUDED_VMIDS="${EXCLUDED_VMIDS} ${vmid}"
     fi
 done
 EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
 
 if [[ -n "${INCLUDED_VMIDS}" ]]; then
-    msg_ok "Included VMIDs confirmed: ${INCLUDED_VMIDS} (Excluded VMIDs:${EXCLUDED_VMIDS:-none})"
+    msg_ok "Active VMs (will be updated): ${INCLUDED_VMIDS}"
+    if [[ -n "${EXCLUDED_VMIDS}" ]]; then
+        msg_info "Excluded VMs (will be skipped): ${EXCLUDED_VMIDS}"
+    fi
 else
-    msg_ok "No VMs selected for updates (Excluded VMIDs: ${EXCLUDED_VMIDS:-none})"
+    msg_ok "No VMs selected for updates (all VMs will be skipped)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -182,35 +185,13 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
     echo -e "${BOLD}   🔧 Configuration & Verification of Selected VMs${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
 
-    GUEST_SCRIPT_B64=$(cat <<'GScript' | base64 -w 0
-#!/usr/bin/env bash
-exec </dev/null >/dev/null 2>&1
-rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log
-systemctl reset-failed pve-autoupdate.service 2>/dev/null
-systemd-run --no-block --unit=pve-autoupdate /bin/bash -c '
-    if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then
-        echo "Detected: CachyOS / Arch Linux" >/tmp/pve-vm-update.log 2>&1
-        pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1
-        echo $? > /tmp/pve-vm-update.rc
-    elif grep -qiE "debian|ubuntu" /etc/os-release 2>/dev/null; then
-        echo "Detected: Debian / Ubuntu" >/tmp/pve-vm-update.log 2>&1
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && \
-        apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1 && \
-        apt-get autoremove -y -qq >>/tmp/pve-vm-update.log 2>&1
-        echo $? > /tmp/pve-vm-update.rc
-    elif grep -qiE "fedora|rhel|rocky|almalinux" /etc/os-release 2>/dev/null; then
-        echo "Detected: Fedora / RHEL" >/tmp/pve-vm-update.log 2>&1
-        dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1
-        echo $? > /tmp/pve-vm-update.rc
-    else
-        echo "Unsupported OS in VM – skipping." >/tmp/pve-vm-update.log 2>&1
-        echo 0 > /tmp/pve-vm-update.rc
-    fi
-'
-exit 0
-GScript
-)
+    GUEST_SCRIPT_B64=$(printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'exec </dev/null >/dev/null 2>&1' \
+        'rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log' \
+        'systemctl reset-failed pve-autoupdate.service 2>/dev/null' \
+        'systemd-run --no-block --unit=pve-autoupdate /bin/bash -c '\''if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then echo "Detected: CachyOS / Arch Linux" >/tmp/pve-vm-update.log 2>&1; pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1; echo $? > /tmp/pve-vm-update.rc; elif grep -qiE "debian|ubuntu" /etc/os-release 2>/dev/null; then echo "Detected: Debian / Ubuntu" >/tmp/pve-vm-update.log 2>&1; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && apt-get -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1 && apt-get autoremove -y -qq >>/tmp/pve-vm-update.log 2>&1; echo $? > /tmp/pve-vm-update.rc; elif grep -qiE "fedora|rhel|rocky|almalinux" /etc/os-release 2>/dev/null; then echo "Detected: Fedora / RHEL" >/tmp/pve-vm-update.log 2>&1; dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1; echo $? > /tmp/pve-vm-update.rc; else echo "Unsupported OS in VM – skipping." >/tmp/pve-vm-update.log 2>&1; echo 0 > /tmp/pve-vm-update.rc; fi'\''' \
+        'exit 0' | base64 -w 0)
 
     for vmid in ${INCLUDED_VMIDS}; do
         echo ""
@@ -245,4 +226,122 @@ GScript
         qga_ready=0
         for _ in $(seq 1 15); do
             if qm agent "$vmid" ping >/dev/null 2>&1; then
-                q
+                qga_ready=1
+                break
+            fi
+            sleep 3
+        done
+
+        if [[ $qga_ready -eq 0 ]]; then
+            msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS (e.g., 'sudo pacman -S qemu-guest-agent' or 'sudo apt install qemu-guest-agent')."
+            continue
+        fi
+        msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
+
+        msg_info "Installing local update script & systemd autostart in VM ${vmid}"
+        if qm guest exec "$vmid" -- /bin/bash -c "
+            mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
+            printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
+            systemctl daemon-reload
+            systemctl enable qemu-guest-agent >/dev/null 2>&1
+            echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
+            chmod +x /usr/local/bin/pve-vm-update.sh
+        " >/dev/null 2>&1; then
+            msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
+        else
+            msg_err "Failed to write files into VM ${vmid}"
+            continue
+        fi
+
+        read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
+        if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
+            msg_info "Rebooting VM ${vmid} for verification test"
+            qm stop "$vmid" >/dev/null
+            qm start "$vmid" >/dev/null
+            test_ok=0
+            for _ in $(seq 1 20); do
+                if qm agent "$vmid" ping >/dev/null 2>&1; then
+                    if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
+                        test_ok=1
+                        break
+                    fi
+                fi
+                sleep 3
+            done
+            if [[ $test_ok -eq 1 ]]; then
+                msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!"
+            else
+                msg_err "Verification failed: VM ${vmid} did not respond in time after reboot."
+            fi
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Save configuration & set up cronjob
+# ---------------------------------------------------------------------------
+echo ""
+msg_info "Writing configuration to ${CONFIG_FILE}"
+cat <<EOF > "${CONFIG_FILE}"
+# Proxmox Auto-Update Configuration
+# Generated on $(date '+%Y-%m-%d %H:%M:%S')
+
+# Container IDs to exclude completely from OS and app updates (space-separated)
+EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
+
+# VM IDs to exclude completely from updates (space-separated)
+EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
+
+# Actively managed VM IDs (informational reference)
+INCLUDED_VMIDS="${INCLUDED_VMIDS}"
+
+# Enable Proxmox VE host updates (true/false)
+UPDATE_HOST="true"
+
+# Enable silent OS updates inside LXC containers (true/false)
+UPDATE_LXC_OS="true"
+
+# Enable application updates inside LXC containers (true/false)
+UPDATE_LXC_APPS="true"
+
+# Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
+UPDATE_VMS="true"
+EOF
+msg_ok "Configuration saved (EXCLUDED_CTIDS='${EXCLUDED_CTIDS}', EXCLUDED_VMIDS='${EXCLUDED_VMIDS}')"
+
+read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
+if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
+    cat <<EOF > "${CRON_FILE}"
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh >> ${LOG_FILE} 2>&1
+EOF
+    chmod 644 "${CRON_FILE}"
+    msg_ok "Cronjob configured (${CRON_FILE})"
+else
+    rm -f "${CRON_FILE}"
+    msg_warn "Cronjob was not enabled."
+fi
+
+echo ""
+echo -e "${BL}=====================================================================${CL}"
+echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}"
+echo -e "${BL}=====================================================================${CL}"
+echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
+echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
+echo -e " • Log File          : ${BOLD}${LOG_FILE}${CL}"
+echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
+echo ""
+
+# ---------------------------------------------------------------------------
+# 4. Prompt: Run full system update now?
+# ---------------------------------------------------------------------------
+read -rp "Would you like to run a full update of the entire system right now? [y/N]: " RUN_NOW
+if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then
+    echo ""
+    msg_info "Starting full system update (Proxmox Host, LXCs, Apps & selected VMs)"
+    "${INSTALL_DIR}/run-all-updates.sh"
+    msg_ok "Full system update completed!"
+else
+    msg_info "All set. You can trigger the update anytime via '${INSTALL_DIR}/run-all-updates.sh'."
+fi

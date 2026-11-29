@@ -288,7 +288,7 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Email Error Notification Setup (msmtp)
+# 3. Email Error Notification Setup & Verification (msmtp)
 # ---------------------------------------------------------------------------
 echo ""
 echo -e "${BL}---------------------------------------------------------------------${CL}"
@@ -308,25 +308,26 @@ if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
         msg_ok "msmtp is already installed"
     fi
 
-    echo ""
-    echo -e " ${INFO} Enter your SMTP credentials (stored locally in ${MSMTP_CONF} with chmod 600):"
-    read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
-    read -rp "   SMTP Host (e.g., smtp.gmail.com, mail.gmx.net, smtp.web.de): " SMTP_HOST
-    read -rp "   SMTP Port [587]: " SMTP_PORT
-    SMTP_PORT="${SMTP_PORT:-587}"
-    read -rp "   SMTP Username (usually your sender email address): " SMTP_USER
-    read -rp "   Sender 'From' Address [${SMTP_USER}]: " SMTP_FROM
-    SMTP_FROM="${SMTP_FROM:-${SMTP_USER}}"
-    read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
-    echo ""
+    while true; do
+        echo ""
+        echo -e " ${INFO} Enter your SMTP credentials (stored locally in ${MSMTP_CONF} with chmod 600):"
+        read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
+        read -rp "   SMTP Host (e.g., smtp.gmail.com, mail.gmx.net, smtp.web.de): " SMTP_HOST
+        read -rp "   SMTP Port [587]: " SMTP_PORT
+        SMTP_PORT="${SMTP_PORT:-587}"
+        read -rp "   SMTP Username (usually your sender email address): " SMTP_USER
+        read -rp "   Sender 'From' Address [${SMTP_USER}]: " SMTP_FROM
+        SMTP_FROM="${SMTP_FROM:-${SMTP_USER}}"
+        read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
+        echo ""
 
-    TLS_STARTTLS="on"
-    if [[ "${SMTP_PORT}" == "465" ]]; then
-        TLS_STARTTLS="off"
-    fi
+        TLS_STARTTLS="on"
+        if [[ "${SMTP_PORT}" == "465" ]]; then
+            TLS_STARTTLS="off"
+        fi
 
-    msg_info "Writing secure SMTP configuration to ${MSMTP_CONF}"
-    cat <<EOF > "${MSMTP_CONF}"
+        msg_info "Writing secure SMTP configuration to ${MSMTP_CONF}"
+        cat <<EOF > "${MSMTP_CONF}"
 defaults
 auth           on
 tls            on
@@ -341,23 +342,42 @@ from           ${SMTP_FROM}
 user           ${SMTP_USER}
 password       ${SMTP_PASS}
 EOF
-    chown root:root "${MSMTP_CONF}"
-    chmod 600 "${MSMTP_CONF}"
-    unset SMTP_PASS
-    msg_ok "SMTP configuration saved securely (${MSMTP_CONF})"
+        chown root:root "${MSMTP_CONF}"
+        chmod 600 "${MSMTP_CONF}"
+        unset SMTP_PASS
+        msg_ok "SMTP configuration saved securely (${MSMTP_CONF})"
 
-    NOTIFY_ON_ERROR="true"
-
-    read -rp "Send a test email to ${NOTIFY_EMAIL} now to verify SMTP settings? [Y/n]: " SEND_TEST_MAIL
-    if [[ "${SEND_TEST_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
+        echo ""
         msg_info "Sending test email to ${NOTIFY_EMAIL}"
-        if printf "To: %s\nFrom: %s\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nEmail alerting for Proxmox server '%s' (%s) is configured and working properly.\n" \
-            "${NOTIFY_EMAIL}" "${SMTP_FROM}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" | msmtp "${NOTIFY_EMAIL}"; then
-            msg_ok "Test email sent successfully! Please check your inbox (and spam folder)."
+        TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+        if printf "To: %s\nFrom: %s\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
+            "${NOTIFY_EMAIL}" "${SMTP_FROM}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
+            msg_ok "SMTP server accepted the test email!"
+            echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
+            read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
+            if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
+                NOTIFY_ON_ERROR="true"
+                rm -f /tmp/msmtp-test.log
+                msg_ok "Email delivery verified and enabled for server '${SERVER_NAME}'!"
+                break
+            else
+                msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or sender/recipient settings)."
+            fi
         else
-            msg_err "Failed to send test email. Check /var/log/msmtp.log or re-run install.sh to adjust SMTP settings."
+            msg_err "Failed to send test email via SMTP!"
+            echo -e "${YW}--- Last SMTP Debug Output (/tmp/msmtp-test.log) ---${CL}"
+            tail -n 12 /tmp/msmtp-test.log || true
+            echo -e "${YW}----------------------------------------------------${CL}"
         fi
-    fi
+
+        rm -f /tmp/msmtp-test.log
+        read -rp "Do you want to re-enter the SMTP settings and try again? [Y/n]: " RETRY_MAIL
+        if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
+            NOTIFY_ON_ERROR="false"
+            msg_warn "Email alerting disabled due to unverified SMTP delivery."
+            break
+        fi
+    done
 else
     msg_info "Email notifications skipped."
 fi

@@ -252,63 +252,6 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
             msg_err "Failed to write files into VM ${vmid}"
             continue
         fi
-msg_info "Checking configuration for VM ${vmid}"
-
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
-        need_reboot=0
-        case "${agent_cfg}" in
-            ""|0*)
-                msg_warn "QEMU Guest Agent is disabled in Proxmox for VM ${vmid}. Enabling agent=1"
-                qm set "$vmid" --agent 1 >/dev/null
-                msg_ok "Proxmox option 'agent: 1' enabled (VM reboot required)"
-                need_reboot=1
-                ;;
-            *)
-                msg_ok "Proxmox option 'agent: 1' is active"
-                ;;
-        esac
-
-        status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
-        if [[ "$status" != "running" ]]; then
-            msg_info "Starting VM ${vmid} to perform guest setup"
-            qm start "$vmid" >/dev/null
-            need_reboot=0
-        elif [[ $need_reboot -eq 1 ]]; then
-            msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
-            qm stop "$vmid" >/dev/null
-            qm start "$vmid" >/dev/null
-        fi
-
-        msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 45s)"
-        qga_ready=0
-        for _ in $(seq 1 15); do
-            if qm agent "$vmid" ping >/dev/null 2>&1; then
-                qga_ready=1
-                break
-            fi
-            sleep 3
-        done
-
-        if [[ $qga_ready -eq 0 ]]; then
-            msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS (e.g., 'sudo pacman -S qemu-guest-agent' or 'sudo apt install qemu-guest-agent')."
-            continue
-        fi
-        msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
-
-        msg_info "Installing local update script & systemd autostart in VM ${vmid}"
-        if qm guest exec "$vmid" -- /bin/bash -c "
-            mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
-            printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
-            systemctl daemon-reload
-            systemctl enable qemu-guest-agent >/dev/null 2>&1
-            echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
-            chmod +x /usr/local/bin/pve-vm-update.sh
-        " >/dev/null 2>&1; then
-            msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
-        else
-            msg_err "Failed to write files into VM ${vmid}"
-            continue
-        fi
 
         read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
         if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then

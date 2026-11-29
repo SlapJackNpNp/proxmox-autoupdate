@@ -6,6 +6,7 @@ INSTALL_DIR="/opt/proxmox-autoupdate"
 CONFIG_FILE="${INSTALL_DIR}/config.env"
 CRON_FILE="/etc/cron.d/proxmox-autoupdate"
 LOG_FILE="/var/log/proxmox-autoupdate.log"
+MSMTP_CONF="/etc/msmtprc"
 
 # Colors & Formatting (Proxmox Community-Scripts style)
 BL="\033[36m"
@@ -41,6 +42,15 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 header
+
+# ---------------------------------------------------------------------------
+# 0. Server Name Identification
+# ---------------------------------------------------------------------------
+DEFAULT_HOSTNAME=$(hostname)
+read -rp "Enter a friendly name for this Proxmox server [${DEFAULT_HOSTNAME}]: " SERVER_NAME
+SERVER_NAME="${SERVER_NAME:-${DEFAULT_HOSTNAME}}"
+msg_ok "Server name set to: ${SERVER_NAME}"
+echo ""
 
 # ---------------------------------------------------------------------------
 # 1. Download scripts
@@ -278,13 +288,95 @@ if [[ -n "${INCLUDED_VMIDS}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Save configuration & set up cronjob
+# 3. Email Error Notification Setup (msmtp)
+# ---------------------------------------------------------------------------
+echo ""
+echo -e "${BL}---------------------------------------------------------------------${CL}"
+echo -e "${BOLD}   📧 Email Alerting on Update Errors (SMTP / msmtp)${CL}"
+echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+NOTIFY_ON_ERROR="false"
+NOTIFY_EMAIL=""
+
+read -rp "Do you want to configure email alerts when an update fails or reports warnings? [y/N]: " SETUP_EMAIL
+if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
+    if ! command -v msmtp >/dev/null 2>&1; then
+        msg_info "Installing msmtp and ca-certificates on Proxmox host"
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq msmtp msmtp-mta ca-certificates
+        msg_ok "msmtp installed"
+    else
+        msg_ok "msmtp is already installed"
+    fi
+
+    echo ""
+    echo -e " ${INFO} Enter your SMTP credentials (stored locally in ${MSMTP_CONF} with chmod 600):"
+    read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
+    read -rp "   SMTP Host (e.g., smtp.gmail.com, mail.gmx.net, smtp.web.de): " SMTP_HOST
+    read -rp "   SMTP Port [587]: " SMTP_PORT
+    SMTP_PORT="${SMTP_PORT:-587}"
+    read -rp "   SMTP Username (usually your sender email address): " SMTP_USER
+    read -rp "   Sender 'From' Address [${SMTP_USER}]: " SMTP_FROM
+    SMTP_FROM="${SMTP_FROM:-${SMTP_USER}}"
+    read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
+    echo ""
+
+    TLS_STARTTLS="on"
+    if [[ "${SMTP_PORT}" == "465" ]]; then
+        TLS_STARTTLS="off"
+    fi
+
+    msg_info "Writing secure SMTP configuration to ${MSMTP_CONF}"
+    cat <<EOF > "${MSMTP_CONF}"
+defaults
+auth           on
+tls            on
+tls_starttls   ${TLS_STARTTLS}
+tls_trust_file /etc/ssl/certs/ca-certificates.crt
+logfile        /var/log/msmtp.log
+
+account        default
+host           ${SMTP_HOST}
+port           ${SMTP_PORT}
+from           ${SMTP_FROM}
+user           ${SMTP_USER}
+password       ${SMTP_PASS}
+EOF
+    chown root:root "${MSMTP_CONF}"
+    chmod 600 "${MSMTP_CONF}"
+    unset SMTP_PASS
+    msg_ok "SMTP configuration saved securely (${MSMTP_CONF})"
+
+    NOTIFY_ON_ERROR="true"
+
+    read -rp "Send a test email to ${NOTIFY_EMAIL} now to verify SMTP settings? [Y/n]: " SEND_TEST_MAIL
+    if [[ "${SEND_TEST_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
+        msg_info "Sending test email to ${NOTIFY_EMAIL}"
+        if printf "To: %s\nFrom: %s\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nEmail alerting for Proxmox server '%s' (%s) is configured and working properly.\n" \
+            "${NOTIFY_EMAIL}" "${SMTP_FROM}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" | msmtp "${NOTIFY_EMAIL}"; then
+            msg_ok "Test email sent successfully! Please check your inbox (and spam folder)."
+        else
+            msg_err "Failed to send test email. Check /var/log/msmtp.log or re-run install.sh to adjust SMTP settings."
+        fi
+    fi
+else
+    msg_info "Email notifications skipped."
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Save configuration & set up cronjob
 # ---------------------------------------------------------------------------
 echo ""
 msg_info "Writing configuration to ${CONFIG_FILE}"
 cat <<EOF > "${CONFIG_FILE}"
 # Proxmox Auto-Update Configuration
 # Generated on $(date '+%Y-%m-%d %H:%M:%S')
+
+# Friendly server identifier included in logs and email alerts
+SERVER_NAME="${SERVER_NAME}"
+
+# Email alerting settings (SMTP credentials are stored in /etc/msmtprc)
+NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"
+NOTIFY_EMAIL="${NOTIFY_EMAIL}"
 
 # Container IDs to exclude completely from OS and app updates (space-separated)
 EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
@@ -307,7 +399,7 @@ UPDATE_LXC_APPS="true"
 # Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
 UPDATE_VMS="true"
 EOF
-msg_ok "Configuration saved (EXCLUDED_CTIDS='${EXCLUDED_CTIDS}', EXCLUDED_VMIDS='${EXCLUDED_VMIDS}')"
+msg_ok "Configuration saved (SERVER_NAME='${SERVER_NAME}', EXCLUDED_CTIDS='${EXCLUDED_CTIDS}', EXCLUDED_VMIDS='${EXCLUDED_VMIDS}')"
 
 read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
 if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
@@ -327,14 +419,16 @@ echo ""
 echo -e "${BL}=====================================================================${CL}"
 echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}"
 echo -e "${BL}=====================================================================${CL}"
+echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
 echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
+echo -e " • Email Alerts      : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled})${CL}"
 echo -e " • Log File          : ${BOLD}${LOG_FILE}${CL}"
 echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
 echo ""
 
 # ---------------------------------------------------------------------------
-# 4. Prompt: Run full system update now?
+# 5. Prompt: Run full system update now?
 # ---------------------------------------------------------------------------
 read -rp "Would you like to run a full update of the entire system right now? [y/N]: " RUN_NOW
 if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then

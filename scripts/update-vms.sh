@@ -10,7 +10,7 @@ fi
 
 EXCLUDED_VMIDS="${EXCLUDED_VMIDS:-}"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starte VM-Updates über QEMU Guest Agent..."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting VM updates via QEMU Guest Agent..."
 
 is_excluded() {
     local vmid="$1"
@@ -39,31 +39,31 @@ VMIDS=$(qm list | awk 'NR>1 {print $1}')
 
 for vmid in $VMIDS; do
     if is_excluded "$vmid"; then
-        echo "-> VM $vmid ist exkludiert. Überspringe."
+        echo "-> VM $vmid is excluded. Skipping."
         continue
     fi
 
     STATUS=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
     if [[ "$STATUS" != "running" ]]; then
-        echo "-> VM $vmid ist gestoppt ($STATUS). Überspringe."
+        echo "-> VM $vmid is stopped ($STATUS). Skipping."
         continue
     fi
 
     if ! wait_for_qga "$vmid"; then
-        echo "-> VM $vmid: QEMU Guest Agent nicht aktiv oder nicht erreichbar. Überspringe."
+        echo "-> VM $vmid: QEMU Guest Agent inactive or unreachable. Skipping."
         continue
     fi
 
-    echo "-> Starte Update in VM $vmid über QEMU Guest Agent..."
+    echo "-> Starting update in VM $vmid via QEMU Guest Agent..."
 
     qm guest exec "$vmid" -- /bin/sh -c 'if [ -x /usr/local/bin/pve-vm-update.sh ]; then /usr/local/bin/pve-vm-update.sh; else rm -f /tmp/pve-vm-update.rc; (apt-get update -qq && apt-get upgrade -y && echo 0 > /tmp/pve-vm-update.rc || echo 1 > /tmp/pve-vm-update.rc) </dev/null >/tmp/pve-vm-update.log 2>&1 & fi' >/dev/null 2>&1 || {
-        echo "WARNUNG: VM $vmid meldete einen Fehler beim Start. Überspringe."
+        echo "WARNING: VM $vmid reported an error on startup. Skipping."
         continue
     }
 
     TIMEOUT=1800
     ELAPSED=0
-    while [[ $ELAPSED -lt $TIMEOUT ]]; do
+    while [[ $ELAPSED -lt$TIMEOUT ]]; do
         sleep 5
         ELAPSED=$((ELAPSED + 5))
 
@@ -75,17 +75,17 @@ for vmid in $VMIDS; do
             qm guest exec "$vmid" -- /bin/rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log >/dev/null 2>&1 || true
 
             if [[ "$EXIT_CODE" == "0" ]]; then
-                echo "-> VM $vmid erfolgreich aktualisiert."
+                echo "-> VM $vmid updated successfully."
             else
-                echo "WARNUNG: Update in VM $vmid endete mit Exit-Code $EXIT_CODE."
+                echo "WARNING: Update in VM $vmid exited with code$EXIT_CODE."
             fi
             break
         fi
     done
 
-    if [[ $ELAPSED -ge $TIMEOUT ]]; then
-        echo "WARNUNG: Timeout nach 30 Minuten für VM $vmid."
+    if [[ $ELAPSED -ge$TIMEOUT ]]; then
+        echo "WARNING: Timeout after 30 minutes for VM $vmid."
     fi
 done
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] VM-Updates abgeschlossen."
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] VM updates completed."

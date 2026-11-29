@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261129_1"
+SCRIPT_VERSION="261129_2"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -38,6 +38,18 @@ VERSION_TAG="${SCRIPT_VERSION}${REMOTE_COMMIT:+ | Commit: ${REMOTE_COMMIT}}"
 is_valid_email() {
     local email="$1"
     if [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
+is_appliance_vm() {
+    local vmid="$1"
+    local vm_name="${2:-}"
+    local cfg_dump
+    cfg_dump=$(qm config "$vmid" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    local combined="${vm_name,,} ${cfg_dump}"
+    if echo "$combined" | grep -qiE 'truenas|haos|home[-_]?assistant|opnsense|pfsense|openwrt|unifi|umbrel|casaos|hassos|appliance'; then
         return 0
     fi
     return 1
@@ -298,6 +310,7 @@ if [[ -f "${CONFIG_FILE}" ]]; then
             "MAX_SNAPSHOTS"
             "CLEANUP_CACHES"
             "REBOOT_HOST_AFTER_UPDATE"
+            "AUTO_START_STOPPED_VMS"
             "UPDATE_HOST"
             "UPDATE_LXC_OS"
             "UPDATE_LXC_APPS"
@@ -348,6 +361,7 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
     printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
     printf " • %-24s : %s\n" "Excluded VMIDs" "${EXCLUDED_VMIDS:-none}"
+    printf " • %-24s : %s\n" "Auto-Start Stopped VMs" "${AUTO_START_STOPPED_VMS}"
     printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP}" "${BACKUP_STORAGE_ID:-none}"
     printf " • %-24s : %s (max %s)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
     printf " • %-24s : %s\n" "Post-Update Cleanup" "${CLEANUP_CACHES}"
@@ -437,19 +451,23 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
 
     VMIDS=$(qm list 2>/dev/null | awk 'NR>1 {print $1}')
     ALL_VMIDS_ARRAY=()
+    APPLIANCE_VMIDS=""
     if [[ -z "${VMIDS}" ]]; then
         msg_warn "No VMs found."
     else
-        printf " %-6s | %-10s | %-22s | %-25s\n" "VMID" "Status" "Name" "QEMU Guest Agent (QGA)"
-        echo "--------+------------+------------------------+--------------------------"
+        printf " %-6s | %-10s | %-22s | %-30s\n" "VMID" "Status" "Name" "Type / QEMU Guest Agent (QGA)"
+        echo "--------+------------+------------------------+--------------------------------"
         for vmid in ${VMIDS}; do
             ALL_VMIDS_ARRAY+=("$vmid")
             status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
             name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
-            agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
-            if [[ "$status" != "running" ]]; then
+            if is_appliance_vm "$vmid" "${name:-}"; then
+                APPLIANCE_VMIDS="${APPLIANCE_VMIDS} ${vmid}"
+                qga_state="Appliance (no guest OS update)"
+            elif [[ "$status" != "running" ]]; then
                 qga_state="VM stopped"
             else
+                agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
                 case "${agent_cfg}" in
                     ""|0*)
                         qga_state="Disabled in Proxmox"
@@ -463,8 +481,13 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
                         ;;
                 esac
             fi
-            printf " %-6s | %-10s | %-22s | %-25s\n" "$vmid" "$status" "${name:-unknown}" "$qga_state"
+            printf " %-6s | %-10s | %-22s | %-30s\n" "$vmid" "$status" "${name:-unknown}" "$qga_state"
         done
+    fi
+    APPLIANCE_VMIDS=$(echo "${APPLIANCE_VMIDS}" | xargs)
+    if [[ -n "${APPLIANCE_VMIDS}" ]]; then
+        echo ""
+        msg_warn "Detected Appliance VMs (locked against guest OS updates): ${APPLIANCE_VMIDS}"
     fi
 
     echo ""
@@ -477,6 +500,23 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     else
         INCLUDED_VMIDS="${DEFAULT_INCL_VMIDS}"
     fi
+
+    # Strip any detected appliance VMIDs from INCLUDED_VMIDS for safety
+    FILTERED_INCL_VMIDS=""
+    for vmid in $INCLUDED_VMIDS; do
+        is_app=0
+        for app_id in $APPLIANCE_VMIDS; do
+            if [[ "$vmid" == "$app_id" ]]; then
+                is_app=1
+                msg_warn "VM ${vmid} is an Appliance and cannot be updated via guest script – excluded automatically."
+                break
+            fi
+        done
+        if [[ $is_app -eq 0 ]]; then
+            FILTERED_INCL_VMIDS="${FILTERED_INCL_VMIDS} ${vmid}"
+        fi
+    done
+    INCLUDED_VMIDS=$(echo "${FILTERED_INCL_VMIDS}" | xargs)
 
     EXCLUDED_VMIDS=""
     for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
@@ -496,10 +536,18 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     done
     EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
 
+    AUTO_START_STOPPED_VMS="false"
     if [[ -n "${INCLUDED_VMIDS}" ]]; then
         msg_ok "Active VMs (will be updated): ${INCLUDED_VMIDS}"
         if [[ -n "${EXCLUDED_VMIDS}" ]]; then
             msg_info "Excluded VMs (will be skipped): ${EXCLUDED_VMIDS}"
+        fi
+        read -rp "Start stopped non-appliance VMs temporarily during update and stop them afterwards? [Y/N, default: N]: " ASK_START_STOPPED
+        if [[ "${ASK_START_STOPPED:-N}" =~ ^[JjYy]$ ]]; then
+            AUTO_START_STOPPED_VMS="true"
+            msg_ok "Temporary start/stop for stopped VMs enabled"
+        else
+            msg_info "Stopped VMs will remain stopped and be skipped"
         fi
     else
         msg_ok "No VMs selected for updates (all VMs will be skipped)"
@@ -1012,6 +1060,9 @@ CLEANUP_CACHES="${CLEANUP_CACHES}"
 # Reboot the entire Proxmox host automatically after all updates finish (true/false)
 REBOOT_HOST_AFTER_UPDATE="${REBOOT_HOST_AFTER_UPDATE}"
 
+# Temporarily start stopped non-appliance VMs for updates and stop them afterwards (true/false)
+AUTO_START_STOPPED_VMS="${AUTO_START_STOPPED_VMS}"
+
 # Container IDs to exclude completely from OS and app updates (space-separated)
 EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
 
@@ -1064,19 +1115,20 @@ echo ""
 echo -e "${BL}=====================================================================${CL}"
 echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}"
 echo -e "${BL}=====================================================================${CL}"
-echo -e " • Installer Version : ${BOLD}${VERSION_TAG}${CL}"
-echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
-echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
-echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
-echo -e " • Self-Update       : ${BOLD}${SELF_UPDATE}${CL}"
-echo -e " • Pre-vzdump Backup : ${BOLD}${CREATE_VZDUMP} (${BACKUP_STORAGE_ID:-none})${CL}"
-echo -e " • Pre-Snapshots     : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOTS})${CL}"
-echo -e " • Disk Cleanup      : ${BOLD}${CLEANUP_CACHES}${CL}"
-echo -e " • Log Retention     : ${BOLD}${LOG_RETENTION_DAYS} days (0 = clear before run)${CL}"
-echo -e " • Host Reboot After : ${BOLD}${REBOOT_HOST_AFTER_UPDATE}${CL}"
-echo -e " • Email Alerts      : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled} | Mode: ${NOTIFY_MODE})${CL}"
-echo -e " • Log File          : ${BOLD}${LOG_FILE}${CL}"
-echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
+echo -e " • Installer Version     : ${BOLD}${VERSION_TAG}${CL}"
+echo -e " • Server Name           : ${BOLD}${SERVER_NAME}${CL}"
+echo -e " • Install Path          : ${BOLD}${INSTALL_DIR}${CL}"
+echo -e " • Configuration         : ${BOLD}${CONFIG_FILE}${CL}"
+echo -e " • Self-Update           : ${BOLD}${SELF_UPDATE}${CL}"
+echo -e " • Auto-Start Stopped VMs: ${BOLD}${AUTO_START_STOPPED_VMS}${CL}"
+echo -e " • Pre-vzdump Backup     : ${BOLD}${CREATE_VZDUMP} (${BACKUP_STORAGE_ID:-none})${CL}"
+echo -e " • Pre-Snapshots         : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOTS})${CL}"
+echo -e " • Disk Cleanup          : ${BOLD}${CLEANUP_CACHES}${CL}"
+echo -e " • Log Retention         : ${BOLD}${LOG_RETENTION_DAYS} days (0 = clear before run)${CL}"
+echo -e " • Host Reboot After     : ${BOLD}${REBOOT_HOST_AFTER_UPDATE}${CL}"
+echo -e " • Email Alerts          : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled} | Mode: ${NOTIFY_MODE})${CL}"
+echo -e " • Log File              : ${BOLD}${LOG_FILE}${CL}"
+echo -e " • Manual Execution      : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
 echo ""
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261129_2"
+SCRIPT_VERSION="261129_3"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -286,10 +286,45 @@ for script in "${SCRIPTS[@]}"; do
 done
 
 # ---------------------------------------------------------------------------
-# 2. Validate existing config.env (completeness & syntax check)
+# 2. Validate existing config.env (full vs. delta upgrade vs. fresh setup)
 # ---------------------------------------------------------------------------
 CONFIG_COMPLETE="false"
+CONFIG_DELTA_ONLY="false"
 CONFIG_REASON="No existing configuration found"
+
+CORE_NON_EMPTY=(
+    "SERVER_NAME"
+    "SELF_UPDATE"
+    "NOTIFY_ON_ERROR"
+    "MIN_FREE_DISK_MB"
+    "LOG_RETENTION_DAYS"
+    "CREATE_SNAPSHOTS"
+    "MAX_SNAPSHOTS"
+    "CLEANUP_CACHES"
+    "REBOOT_HOST_AFTER_UPDATE"
+    "UPDATE_HOST"
+    "UPDATE_LXC_OS"
+    "UPDATE_LXC_APPS"
+    "UPDATE_VMS"
+)
+CORE_DEFINED=(
+    "NOTIFY_EMAIL"
+    "EXCLUDED_CTIDS"
+    "EXCLUDED_VMIDS"
+    "INCLUDED_VMIDS"
+)
+NEW_NON_EMPTY=(
+    "NOTIFY_MODE"
+    "CREATE_VZDUMP"
+    "AUTO_START_STOPPED_VMS"
+)
+NEW_DEFINED=(
+    "BACKUP_STORAGE_ID"
+    "BACKUP_PRUNE_RULE"
+)
+
+missing_core=()
+missing_new=()
 
 if [[ -f "${CONFIG_FILE}" ]]; then
     if bash -n "${CONFIG_FILE}" 2>/dev/null; then
@@ -298,49 +333,36 @@ if [[ -f "${CONFIG_FILE}" ]]; then
         source "${CONFIG_FILE}" 2>/dev/null || true
         set +a
 
-        REQUIRED_NON_EMPTY=(
-            "SERVER_NAME"
-            "SELF_UPDATE"
-            "NOTIFY_ON_ERROR"
-            "NOTIFY_MODE"
-            "MIN_FREE_DISK_MB"
-            "LOG_RETENTION_DAYS"
-            "CREATE_VZDUMP"
-            "CREATE_SNAPSHOTS"
-            "MAX_SNAPSHOTS"
-            "CLEANUP_CACHES"
-            "REBOOT_HOST_AFTER_UPDATE"
-            "AUTO_START_STOPPED_VMS"
-            "UPDATE_HOST"
-            "UPDATE_LXC_OS"
-            "UPDATE_LXC_APPS"
-            "UPDATE_VMS"
-        )
-        REQUIRED_DEFINED=(
-            "NOTIFY_EMAIL"
-            "BACKUP_STORAGE_ID"
-            "BACKUP_PRUNE_RULE"
-            "EXCLUDED_CTIDS"
-            "EXCLUDED_VMIDS"
-            "INCLUDED_VMIDS"
-        )
-
-        missing_items=()
-        for var in "${REQUIRED_NON_EMPTY[@]}"; do
+        for var in "${CORE_NON_EMPTY[@]}"; do
             if [[ -z "${!var:-}" ]]; then
-                missing_items+=("$var")
+                missing_core+=("$var")
             fi
         done
-        for var in "${REQUIRED_DEFINED[@]}"; do
+        for var in "${CORE_DEFINED[@]}"; do
             if [[ ! -v "$var" ]]; then
-                missing_items+=("$var")
+                missing_core+=("$var")
             fi
         done
 
-        if [[ ${#missing_items[@]} -gt 0 ]]; then
-            CONFIG_REASON="Incomplete configuration (missing: ${missing_items[*]})"
+        for var in "${NEW_NON_EMPTY[@]}"; do
+            if [[ -z "${!var:-}" ]]; then
+                missing_new+=("$var")
+            fi
+        done
+        for var in "${NEW_DEFINED[@]}"; do
+            if [[ ! -v "$var" ]]; then
+                missing_new+=("$var")
+            fi
+        done
+
+        if [[ ${#missing_core[@]} -gt 0 ]]; then
+            CONFIG_REASON="Incomplete core configuration (missing: ${missing_core[*]})"
         elif [[ "${NOTIFY_ON_ERROR}" == "true" ]] && { ! is_valid_email "${NOTIFY_EMAIL:-}" || [[ ! -s "${MSMTP_CONF}" ]]; }; then
             CONFIG_REASON="Email alerting enabled, but recipient email or ${MSMTP_CONF} is missing/invalid"
+        elif [[ ${#missing_new[@]} -gt 0 ]]; then
+            CONFIG_DELTA_ONLY="true"
+            CONFIG_COMPLETE="true"
+            CONFIG_REASON="Existing core config valid; new options to configure: ${missing_new[*]}"
         else
             CONFIG_COMPLETE="true"
         fi
@@ -353,7 +375,7 @@ USE_EXISTING_CONFIG="false"
 echo ""
 if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     echo -e "${BL}---------------------------------------------------------------------${CL}"
-    echo -e "${BOLD}   📋 Existing Valid Configuration Detected (${CONFIG_FILE})${CL}"
+    echo -e "${BOLD}   📋 Existing Configuration Detected (${CONFIG_FILE})${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     printf " • %-24s : %s\n" "Installer Version" "${VERSION_TAG}"
     printf " • %-24s : %s\n" "Server Name" "${SERVER_NAME}"
@@ -361,21 +383,123 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
     printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
     printf " • %-24s : %s\n" "Excluded VMIDs" "${EXCLUDED_VMIDS:-none}"
-    printf " • %-24s : %s\n" "Auto-Start Stopped VMs" "${AUTO_START_STOPPED_VMS}"
-    printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP}" "${BACKUP_STORAGE_ID:-none}"
+    printf " • %-24s : %s\n" "Auto-Start Stopped VMs" "${AUTO_START_STOPPED_VMS:-false (new)}"
+    printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP:-false (new)}" "${BACKUP_STORAGE_ID:-none}"
     printf " • %-24s : %s (max %s)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
     printf " • %-24s : %s\n" "Post-Update Cleanup" "${CLEANUP_CACHES}"
     printf " • %-24s : %s days (0 = clear before run)\n" "Log Retention" "${LOG_RETENTION_DAYS}"
     printf " • %-24s : %s MB\n" "Min. Free Disk Space" "${MIN_FREE_DISK_MB}"
     printf " • %-24s : %s\n" "Reboot Host After Update" "${REBOOT_HOST_AFTER_UPDATE}"
-    printf " • %-24s : %s (%s | Mode: %s)\n" "Email Notifications" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}" "${NOTIFY_MODE}"
+    printf " • %-24s : %s (%s | Mode: %s)\n" "Email Notifications" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}" "${NOTIFY_MODE:-errors (new)}"
     echo ""
-    read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
-    if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
-        USE_EXISTING_CONFIG="true"
-        msg_ok "Existing configuration confirmed and retained!"
+
+    if [[ "${CONFIG_DELTA_ONLY}" == "true" ]]; then
+        msg_info "New options detected (${missing_new[*]}) – keeping existing settings and asking only for new options"
+        read -rp "Keep existing settings and only configure the new options? [Y = only new options / N = edit everything from scratch, default: Y]: " KEEP_CFG
+        if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
+            USE_EXISTING_CONFIG="true"
+
+            if [[ ! -v BACKUP_STORAGE_ID || ! -v BACKUP_PRUNE_RULE ]]; then
+                EXT_BACKUP_INFO=$(awk '
+                    /^(pbs|nfs|cifs|glusterfs):/ {
+                        split($0, a, ": ")
+                        st_type = a[1]
+                        st_id = a[2]
+                        is_backup = 0
+                        disabled = 0
+                        prune = ""
+                        next
+                    }
+                    /^[a-z]+:/ {
+                        if (st_id != "" && is_backup == 1 && disabled == 0) {
+                            print st_id "|" st_type "|" prune
+                        }
+                        st_id = ""
+                        next
+                    }
+                    /^[[:space:]]+content[[:space:]]+/ && $0 ~ /backup/ { is_backup = 1 }
+                    /^[[:space:]]+disable[[:space:]]+1/ { disabled = 1 }
+                    /^[[:space:]]+prune-backups[[:space:]]+/ {
+                        sub(/^[[:space:]]+prune-backups[[:space:]]+/, "", $0)
+                        prune = $0
+                    }
+                    END {
+                        if (st_id != "" && is_backup == 1 && disabled == 0) {
+                            print st_id "|" st_type "|" prune
+                        }
+                    }
+                ' /etc/pve/storage.cfg 2>/dev/null | head -n 1 || true)
+                BACKUP_STORAGE_ID=""
+                BACKUP_PRUNE_RULE=""
+                DETECTED_KEEP_LAST=""
+                if [[ -n "${EXT_BACKUP_INFO}" ]]; then
+                    IFS='|' read -r BKP_ID BKP_TYPE BKP_PRUNE <<< "${EXT_BACKUP_INFO}"
+                    BACKUP_STORAGE_ID="${BKP_ID}"
+                    BACKUP_PRUNE_RULE="${BKP_PRUNE}"
+                    DETECTED_KEEP_LAST=$(echo "${BKP_PRUNE}" | grep -oE 'keep-last=[0-9]+' | cut -d= -f2 || true)
+                fi
+            fi
+
+            if [[ -z "${CREATE_VZDUMP:-}" ]]; then
+                if [[ -n "${BACKUP_STORAGE_ID:-}" ]]; then
+                    read -rp "Run a silent vzdump backup to '${BACKUP_STORAGE_ID}' before updating each LXC/VM? [Y/N, default: Y]: " ASK_VZDUMP
+                    if [[ "${ASK_VZDUMP:-Y}" =~ ^[JjYy]$ ]]; then
+                        CREATE_VZDUMP="true"
+                        CREATE_SNAPSHOTS="false"
+                        MAX_SNAPSHOTS="${DETECTED_KEEP_LAST:-3}"
+                    else
+                        CREATE_VZDUMP="false"
+                    fi
+                else
+                    CREATE_VZDUMP="false"
+                fi
+            fi
+
+            if [[ -z "${AUTO_START_STOPPED_VMS:-}" ]]; then
+                read -rp "Start stopped non-appliance VMs temporarily during update and stop them afterwards? [Y/N, default: N]: " ASK_START_STOPPED
+                if [[ "${ASK_START_STOPPED:-N}" =~ ^[JjYy]$ ]]; then
+                    AUTO_START_STOPPED_VMS="true"
+                else
+                    AUTO_START_STOPPED_VMS="false"
+                fi
+            fi
+
+            if [[ -z "${NOTIFY_MODE:-}" ]]; then
+                echo "   When should an email summary be sent?"
+                echo "   1) Only when errors or warnings occur (default)"
+                echo "   2) Always after every update run (both on success AND on errors/warnings)"
+                read -rp "   Choose notification mode [1-2, default: 1]: " MAIL_MODE_CHOICE
+                if [[ "${MAIL_MODE_CHOICE}" == "2" ]]; then
+                    NOTIFY_MODE="always"
+                else
+                    NOTIFY_MODE="errors"
+                fi
+            fi
+
+            for kv in \
+                "NOTIFY_MODE=\"${NOTIFY_MODE}\"" \
+                "CREATE_VZDUMP=\"${CREATE_VZDUMP}\"" \
+                "BACKUP_STORAGE_ID=\"${BACKUP_STORAGE_ID:-}\"" \
+                "BACKUP_PRUNE_RULE=\"${BACKUP_PRUNE_RULE:-}\"" \
+                "AUTO_START_STOPPED_VMS=\"${AUTO_START_STOPPED_VMS}\""
+            do
+                key="${kv%%=*}"
+                if ! grep -qE "^${key}=" "${CONFIG_FILE}"; then
+                    echo "${kv}" >> "${CONFIG_FILE}"
+                fi
+            done
+            msg_ok "New options saved to ${CONFIG_FILE}; existing settings preserved!"
+        else
+            msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
+        fi
     else
-        msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
+        read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
+        if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
+            USE_EXISTING_CONFIG="true"
+            msg_ok "Existing configuration confirmed and retained!"
+        else
+            msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
+        fi
     fi
 else
     msg_warn "${CONFIG_REASON} – starting full interactive setup."
@@ -501,7 +625,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         INCLUDED_VMIDS="${DEFAULT_INCL_VMIDS}"
     fi
 
-    # Strip any detected appliance VMIDs from INCLUDED_VMIDS for safety
     FILTERED_INCL_VMIDS=""
     for vmid in $INCLUDED_VMIDS; do
         is_app=0

@@ -384,10 +384,8 @@ if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
             echo -e " ${INFO} ${YW}${PROVIDER_HINT}${CL}"
         fi
 
-        read -rp "   SMTP Username (usually your sender email address): " SMTP_USER
+        read -rp "   SMTP Username (your sender email address): " SMTP_USER
         SMTP_USER=$(echo "${SMTP_USER}" | xargs)
-        read -rp "   Sender 'From' Address [${SMTP_USER}]: " SMTP_FROM
-        SMTP_FROM=$(echo "${SMTP_FROM:-${SMTP_USER}}" | xargs)
         read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
         echo ""
 
@@ -408,7 +406,7 @@ logfile        /var/log/msmtp.log
 account        default
 host           ${SMTP_HOST}
 port           ${SMTP_PORT}
-from           ${SMTP_FROM}
+from           ${SMTP_USER}
 user           ${SMTP_USER}
 password       ${SMTP_PASS}
 EOF
@@ -420,8 +418,8 @@ EOF
         echo ""
         msg_info "Sending test email to ${NOTIFY_EMAIL}"
         TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
-        if printf "To: %s\nFrom: %s\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
-            "${NOTIFY_EMAIL}" "${SMTP_FROM}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
+        if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
+            "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
             msg_ok "SMTP server accepted the test email!"
             echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
             read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
@@ -431,7 +429,7 @@ EOF
                 msg_ok "Email delivery verified and enabled for server '${SERVER_NAME}'!"
                 break
             else
-                msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or sender/recipient settings)."
+                msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or settings)."
             fi
         else
             msg_err "Failed to send test email via SMTP!"
@@ -451,6 +449,7 @@ EOF
 else
     msg_info "Email notifications skipped."
 fi
+
 
 # ---------------------------------------------------------------------------
 # 4. Save configuration & set up cronjob

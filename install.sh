@@ -52,18 +52,9 @@ fi
 header
 
 # ---------------------------------------------------------------------------
-# 0. Server Name Identification
+# 1. Download / Update core scripts
 # ---------------------------------------------------------------------------
-DEFAULT_HOSTNAME=$(hostname)
-read -rp "Enter a friendly name for this Proxmox server [${DEFAULT_HOSTNAME}]: " SERVER_NAME
-SERVER_NAME="${SERVER_NAME:-${DEFAULT_HOSTNAME}}"
-msg_ok "Server name set to: ${SERVER_NAME}"
-echo ""
-
-# ---------------------------------------------------------------------------
-# 1. Download scripts
-# ---------------------------------------------------------------------------
-msg_info "Creating installation directory ${INSTALL_DIR}"
+msg_info "Preparing installation directory ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
 msg_ok "Directory ready"
 
@@ -82,449 +73,561 @@ for script in "${SCRIPTS[@]}"; do
     msg_ok "${script} installed"
 done
 
-echo ""
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-echo -e "${BOLD}   📦 Detected LXC Containers on this Host${CL}"
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-
-CTIDS=$(pct list 2>/dev/null | awk 'NR>1 {print $1}')
-if [[ -z "${CTIDS}" ]]; then
-    msg_warn "No LXC containers found."
-else
-    printf " %-6s | %-10s | %-22s | %-25s\n" "CTID" "Status" "Hostname" "Detected Services/Apps"
-    echo "--------+------------+------------------------+--------------------------"
-    for ctid in ${CTIDS}; do
-        status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
-        hostname=$(pct config "$ctid" 2>/dev/null | awk '/^hostname:/ {print $2}')
-        apps=""
-        if [[ "$status" == "running" ]]; then
-            detected=$(pct exec "$ctid" -- /bin/sh -c '
-                found=""
-                if command -v docker >/dev/null 2>&1; then found="${found}Docker "; fi
-                if [ -x /srv/homeassistant/bin/hass ]; then found="${found}HomeAssistant "; fi
-                if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
-                if systemctl is-active pihole-FTL >/dev/null 2>&1; then found="${found}Pi-hole "; fi
-                if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
-                if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
-                echo "$found"
-            ' 2>/dev/null || true)
-            apps="${detected:-Standard OS}"
-        else
-            apps="(stopped)"
-        fi
-        printf " %-6s | %-10s | %-22s | %-25s\n" "$ctid" "$status" "${hostname:-unknown}" "$apps"
-    done
-fi
-
-echo ""
-read -rp "Which LXC CTIDs should be EXCLUDED from auto-updates? (space-separated, Enter = none): " EXCLUDED_CTIDS
-EXCLUDED_CTIDS=$(echo "${EXCLUDED_CTIDS}" | xargs)
-if [[ -n "${EXCLUDED_CTIDS}" ]]; then
-    msg_ok "Excluded LXC CTIDs (will be skipped): ${EXCLUDED_CTIDS}"
-else
-    msg_ok "No LXC containers excluded (all running LXCs will be updated)"
-fi
-
-echo ""
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-echo -e "${BOLD}   🖥️  Detected Virtual Machines (VMs) on this Host${CL}"
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-
-VMIDS=$(qm list 2>/dev/null | awk 'NR>1 {print $1}')
-ALL_VMIDS_ARRAY=()
-if [[ -z "${VMIDS}" ]]; then
-    msg_warn "No VMs found."
-else
-    printf " %-6s | %-10s | %-22s | %-25s\n" "VMID" "Status" "Name" "QEMU Guest Agent (QGA)"
-    echo "--------+------------+------------------------+--------------------------"
-    for vmid in ${VMIDS}; do
-        ALL_VMIDS_ARRAY+=("$vmid")
-        status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
-        name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
-        if [[ "$status" != "running" ]]; then
-            qga_state="VM stopped"
-        else
-            case "${agent_cfg}" in
-                ""|0*)
-                    qga_state="Disabled in Proxmox"
-                    ;;
-                *)
-                    if qm agent "$vmid" ping >/dev/null 2>&1; then
-                        qga_state="Active & reachable"
-                    else
-                        qga_state="Unreachable / missing"
-                    fi
-                    ;;
-            esac
-        fi
-        printf " %-6s | %-10s | %-22s | %-25s\n" "$vmid" "$status" "${name:-unknown}" "$qga_state"
-    done
-fi
-
-echo ""
-read -rp "Which VMIDs should be ACTIVELY updated via auto-update? (space-separated, e.g., 102, Enter = none): " INCLUDED_VMIDS
-INCLUDED_VMIDS=$(echo "${INCLUDED_VMIDS}" | xargs)
-
-EXCLUDED_VMIDS=""
-for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
-    if [[ -z "$vmid" ]]; then
-        continue
-    fi
-    keep=0
-    for inc in $INCLUDED_VMIDS; do
-        if [[ "$vmid" == "$inc" ]]; then
-            keep=1
-            break
-        fi
-    done
-    if [[ $keep -eq 0 ]]; then
-        EXCLUDED_VMIDS="${EXCLUDED_VMIDS} ${vmid}"
-    fi
-done
-EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
-
-if [[ -n "${INCLUDED_VMIDS}" ]]; then
-    msg_ok "Active VMs (will be updated): ${INCLUDED_VMIDS}"
-    if [[ -n "${EXCLUDED_VMIDS}" ]]; then
-        msg_info "Excluded VMs (will be skipped): ${EXCLUDED_VMIDS}"
-    fi
-else
-    msg_ok "No VMs selected for updates (all VMs will be skipped)"
-fi
-
 # ---------------------------------------------------------------------------
-# 2. Maintenance, Snapshots, Logs & Reboot Options
+# 2. Validate existing config.env (completeness & syntax check)
 # ---------------------------------------------------------------------------
-echo ""
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-echo -e "${BOLD}   ⚙️  Maintenance, Snapshots, Logs & Reboot Options${CL}"
-echo -e "${BL}---------------------------------------------------------------------${CL}"
+CONFIG_COMPLETE="false"
+CONFIG_REASON="No existing configuration found"
 
-# Check for external backup storage (PBS, NFS, CIFS, GlusterFS)
-EXT_BACKUP_STORAGES=$(pvesm status --content backup 2>/dev/null | awk 'NR>1 && $3=="active" && ($2=="pbs" || $2=="nfs" || $2=="cifs" || $2=="glusterfs") {print $1 " (" $2 ")"}' | xargs || true)
-if [[ -n "${EXT_BACKUP_STORAGES}" ]]; then
-    msg_ok "External backup storage detected: ${EXT_BACKUP_STORAGES}"
-else
-    msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
-fi
+if [[ -f "${CONFIG_FILE}" ]]; then
+    if bash -n "${CONFIG_FILE}" 2>/dev/null; then
+        # Load existing values in a subshell or current shell safely
+        set -a
+        # shellcheck disable=SC1090
+        source "${CONFIG_FILE}" 2>/dev/null || true
+        set +a
 
-# 2.0 Self-update of suite scripts
-read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/n]: " ASK_SELF_UPDATE
-if [[ "${ASK_SELF_UPDATE:-Y}" =~ ^[JjYy]$ ]]; then
-    SELF_UPDATE="true"
-    msg_ok "Automatic script self-update enabled (your config.env settings remain untouched)"
-else
-    SELF_UPDATE="false"
-    msg_info "Automatic script self-update disabled"
-fi
+        REQUIRED_NON_EMPTY=(
+            "SERVER_NAME"
+            "SELF_UPDATE"
+            "NOTIFY_ON_ERROR"
+            "MIN_FREE_DISK_MB"
+            "LOG_RETENTION_DAYS"
+            "CREATE_SNAPSHOTS"
+            "MAX_SNAPSHOTS"
+            "CLEANUP_CACHES"
+            "REBOOT_HOST_AFTER_UPDATE"
+            "UPDATE_HOST"
+            "UPDATE_LXC_OS"
+            "UPDATE_LXC_APPS"
+            "UPDATE_VMS"
+        )
+        REQUIRED_DEFINED=(
+            "NOTIFY_EMAIL"
+            "EXCLUDED_CTIDS"
+            "EXCLUDED_VMIDS"
+            "INCLUDED_VMIDS"
+        )
 
-# 2a. Snapshots & retention
-read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/n]: " ASK_SNAP
-if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
-    CREATE_SNAPSHOTS="true"
-    read -rp "How many 'pre-autoupdate' snapshots should be kept if an external backup storage exists? [3]: " MAX_SNAPSHOTS
-    MAX_SNAPSHOTS="${MAX_SNAPSHOTS:-3}"
-    if ! [[ "${MAX_SNAPSHOTS}" =~ ^[1-9][0-9]*$ ]]; then
-        MAX_SNAPSHOTS=3
-    fi
-    msg_ok "Pre-update snapshots enabled (keep last ${MAX_SNAPSHOTS} if external backup exists; auto-delete after successful update if local-only)"
-else
-    CREATE_SNAPSHOTS="false"
-    MAX_SNAPSHOTS="0"
-    msg_info "Automatic pre-update snapshots disabled"
-fi
-
-# 2b. Cache, journal & orphan package cleanup
-read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/n]: " ASK_CLEANUP
-if [[ "${ASK_CLEANUP:-Y}" =~ ^[JjYy]$ ]]; then
-    CLEANUP_CACHES="true"
-    msg_ok "Comprehensive post-update disk cleanup enabled (Host, LXCs & VMs)"
-else
-    CLEANUP_CACHES="false"
-    msg_info "Post-update disk cleanup disabled"
-fi
-
-# 2c. Log retention policy
-echo ""
-echo -e " ${INFO} Log retention options for ${LOG_FILE}:"
-echo "   1) Clear log before every update run (keep only latest run)"
-echo "   2) Keep log entries from the last X days"
-read -rp "   Choose log retention mode [1-2, default 1]: " LOG_MODE
-if [[ "${LOG_MODE}" == "2" ]]; then
-    read -rp "   How many days of logs should be kept? [14]: " LOG_RETENTION_DAYS
-    LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-14}"
-    if ! [[ "${LOG_RETENTION_DAYS}" =~ ^[1-9][0-9]*$ ]]; then
-        LOG_RETENTION_DAYS=14
-    fi
-    msg_ok "Log retention set to keep the last ${LOG_RETENTION_DAYS} days"
-else
-    LOG_RETENTION_DAYS="0"
-    msg_ok "Log will be cleared before every update run"
-fi
-
-# 2d. Host reboot after update
-echo ""
-read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/n]: " ASK_REBOOT
-if [[ "${ASK_REBOOT:-Y}" =~ ^[JjYy]$ ]]; then
-    REBOOT_HOST_AFTER_UPDATE="true"
-    msg_ok "Full Proxmox host reboot after update run enabled"
-else
-    REBOOT_HOST_AFTER_UPDATE="false"
-    msg_info "Automatic Proxmox host reboot disabled"
-fi
-
-# ---------------------------------------------------------------------------
-# 3. Configure & verify selected VMs
-# ---------------------------------------------------------------------------
-if [[ -n "${INCLUDED_VMIDS}" ]]; then
-    echo ""
-    echo -e "${BL}---------------------------------------------------------------------${CL}"
-    echo -e "${BOLD}   🔧 Configuration & Verification of Selected VMs${CL}"
-    echo -e "${BL}---------------------------------------------------------------------${CL}"
-
-    GUEST_SCRIPT_B64=$(printf '%s\n' \
-        '#!/usr/bin/env bash' \
-        'CLEANUP="${1:-true}"' \
-        'exec </dev/null >/dev/null 2>&1' \
-        'rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log' \
-        'systemctl reset-failed pve-autoupdate.service 2>/dev/null' \
-        'systemd-run --no-block --unit=pve-autoupdate /bin/bash -c "
-            cleanup_common() {
-                if command -v journalctl >/dev/null 2>&1; then
-                    journalctl --vacuum-time=7d >>/tmp/pve-vm-update.log 2>&1 || true
-                fi
-                if command -v docker >/dev/null 2>&1; then
-                    docker image prune -af >>/tmp/pve-vm-update.log 2>&1 || true
-                    docker builder prune -af >>/tmp/pve-vm-update.log 2>&1 || true
-                fi
-            }
-            if grep -qiE \"cachyos|arch\" /etc/os-release 2>/dev/null; then
-                echo \"Detected: CachyOS / Arch Linux\" >/tmp/pve-vm-update.log 2>&1
-                pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1
-                rc=\$?
-                if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
-                    if command -v paccache >/dev/null 2>&1; then
-                        paccache -rk1 >>/tmp/pve-vm-update.log 2>&1 || true
-                    else
-                        yes | pacman -Sc >>/tmp/pve-vm-update.log 2>&1 || true
-                    fi
-                    cleanup_common
-                fi
-                echo \$rc > /tmp/pve-vm-update.rc
-            elif grep -qiE \"debian|ubuntu\" /etc/os-release 2>/dev/null; then
-                echo \"Detected: Debian / Ubuntu\" >/tmp/pve-vm-update.log 2>&1
-                export DEBIAN_FRONTEND=noninteractive
-                apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && \
-                apt-get -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1
-                rc=\$?
-                if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
-                    apt-get autoremove --purge -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
-                    apt-get autoclean -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
-                    apt-get clean >>/tmp/pve-vm-update.log 2>&1 || true
-                    cleanup_common
-                fi
-                echo \$rc > /tmp/pve-vm-update.rc
-            elif grep -qiE \"fedora|rhel|rocky|almalinux\" /etc/os-release 2>/dev/null; then
-                echo \"Detected: Fedora / RHEL\" >/tmp/pve-vm-update.log 2>&1
-                dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1
-                rc=\$?
-                if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
-                    dnf autoremove -y -q >>/tmp/pve-vm-update.log 2>&1 || true
-                    dnf clean all -q >>/tmp/pve-vm-update.log 2>&1 || true
-                    cleanup_common
-                fi
-                echo \$rc > /tmp/pve-vm-update.rc
-            else
-                echo \"Unsupported OS in VM – skipping.\" >/tmp/pve-vm-update.log 2>&1
-                echo 0 > /tmp/pve-vm-update.rc
+        missing_items=()
+        for var in "${REQUIRED_NON_EMPTY[@]}"; do
+            if [[ -z "${!var:-}" ]]; then
+                missing_items+=("$var")
             fi
-        "' \
-        'exit 0' | base64 -w 0)
-
-    for vmid in ${INCLUDED_VMIDS}; do
-        echo ""
-        msg_info "Checking configuration for VM ${vmid}"
-
-        agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
-        need_reboot=0
-        case "${agent_cfg}" in
-            ""|0*)
-                msg_warn "QEMU Guest Agent is disabled in Proxmox VM hardware options for VM ${vmid}. Enabling it now"
-                qm set "$vmid" --agent 1 >/dev/null
-                msg_ok "QEMU Guest Agent enabled in Proxmox VM hardware options (VM reboot required)"
-                need_reboot=1
-                ;;
-            *)
-                msg_ok "QEMU Guest Agent is enabled in Proxmox VM hardware options"
-                ;;
-        esac
-
-        status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
-        if [[ "$status" != "running" ]]; then
-            msg_info "Starting VM ${vmid} to perform guest setup"
-            qm start "$vmid" >/dev/null
-            need_reboot=0
-        elif [[ $need_reboot -eq 1 ]]; then
-            msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
-            qm stop "$vmid" >/dev/null
-            qm start "$vmid" >/dev/null
-        fi
-
-        msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 45s)"
-        qga_ready=0
-        for _ in $(seq 1 15); do
-            if qm agent "$vmid" ping >/dev/null 2>&1; then
-                qga_ready=1
-                break
+        done
+        for var in "${REQUIRED_DEFINED[@]}"; do
+            if [[ ! -v "$var" ]]; then
+                missing_items+=("$var")
             fi
-            sleep 3
         done
 
-        if [[ $qga_ready -eq 0 ]]; then
-            msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS (e.g., 'sudo pacman -S qemu-guest-agent' or 'sudo apt install qemu-guest-agent')."
-            continue
-        fi
-        msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
-
-        msg_info "Installing local update script & systemd autostart in VM ${vmid}"
-        if qm guest exec "$vmid" -- /bin/bash -c "
-            mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
-            printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
-            systemctl daemon-reload
-            systemctl enable qemu-guest-agent >/dev/null 2>&1
-            echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
-            chmod +x /usr/local/bin/pve-vm-update.sh
-        " >/dev/null 2>&1; then
-            msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
+        if [[ ${#missing_items[@]} -gt 0 ]]; then
+            CONFIG_REASON="Incomplete configuration (missing: ${missing_items[*]})"
+        elif [[ "${NOTIFY_ON_ERROR}" == "true" ]] && { ! is_valid_email "${NOTIFY_EMAIL:-}" || [[ ! -s "${MSMTP_CONF}" ]]; }; then
+            CONFIG_REASON="Email alerting enabled, but recipient email or ${MSMTP_CONF} is missing/invalid"
         else
-            msg_err "Failed to write files into VM ${vmid}"
+            CONFIG_COMPLETE="true"
+        fi
+    else
+        CONFIG_REASON="Syntax error in existing ${CONFIG_FILE}"
+    fi
+fi
+
+USE_EXISTING_CONFIG="false"
+echo ""
+if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   📋 Existing Valid Configuration Detected (${CONFIG_FILE})${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    printf " • %-24s : %s\n" "Server Name" "${SERVER_NAME}"
+    printf " • %-24s : %s\n" "Self-Update Scripts" "${SELF_UPDATE}"
+    printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
+    printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
+    printf " • %-24s : %s\n" "Excluded VMIDs" "${EXCLUDED_VMIDS:-none}"
+    printf " • %-24s : %s (keep last %s if external backup exists)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
+    printf " • %-24s : %s\n" "Post-Update Cleanup" "${CLEANUP_CACHES}"
+    printf " • %-24s : %s days (0 = clear before run)\n" "Log Retention" "${LOG_RETENTION_DAYS}"
+    printf " • %-24s : %s MB\n" "Min. Free Disk Space" "${MIN_FREE_DISK_MB}"
+    printf " • %-24s : %s\n" "Reboot Host After Update" "${REBOOT_HOST_AFTER_UPDATE}"
+    printf " • %-24s : %s (%s)\n" "Email Error Alerts" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}"
+    echo ""
+    read -rp "Keep and apply these existing settings? [Y/n]: " KEEP_CFG
+    if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
+        USE_EXISTING_CONFIG="true"
+        msg_ok "Existing configuration confirmed and retained!"
+    else
+        msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
+    fi
+else
+    msg_warn "${CONFIG_REASON} – starting full interactive setup."
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Full Interactive Setup (runs if config missing/invalid or user declined)
+# ---------------------------------------------------------------------------
+if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   🏷️  Server Identification${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    DEFAULT_SERVER_NAME="${SERVER_NAME:-$(hostname)}"
+    read -rp "Enter a friendly name for this Proxmox server [${DEFAULT_SERVER_NAME}]: " INPUT_SERVER_NAME
+    SERVER_NAME="${INPUT_SERVER_NAME:-${DEFAULT_SERVER_NAME}}"
+    msg_ok "Server name set to: ${SERVER_NAME}"
+
+    # 3a. LXC Discovery & Selection
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   📦 Detected LXC Containers on this Host${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+    CTIDS=$(pct list 2>/dev/null | awk 'NR>1 {print $1}')
+    if [[ -z "${CTIDS}" ]]; then
+        msg_warn "No LXC containers found."
+    else
+        printf " %-6s | %-10s | %-22s | %-25s\n" "CTID" "Status" "Hostname" "Detected Services/Apps"
+        echo "--------+------------+------------------------+--------------------------"
+        for ctid in ${CTIDS}; do
+            status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
+            hostname=$(pct config "$ctid" 2>/dev/null | awk '/^hostname:/ {print $2}')
+            apps=""
+            if [[ "$status" == "running" ]]; then
+                detected=$(pct exec "$ctid" -- /bin/sh -c '
+                    found=""
+                    if command -v docker >/dev/null 2>&1; then found="${found}Docker "; fi
+                    if [ -x /srv/homeassistant/bin/hass ]; then found="${found}HomeAssistant "; fi
+                    if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
+                    if systemctl is-active pihole-FTL >/dev/null 2>&1; then found="${found}Pi-hole "; fi
+                    if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
+                    if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
+                    echo "$found"
+                ' 2>/dev/null || true)
+                apps="${detected:-Standard OS}"
+            else
+                apps="(stopped)"
+            fi
+            printf " %-6s | %-10s | %-22s | %-25s\n" "$ctid" "$status" "${hostname:-unknown}" "$apps"
+        done
+    fi
+
+    echo ""
+    DEFAULT_EXCL_CTIDS="${EXCLUDED_CTIDS:-}"
+    read -rp "Which LXC CTIDs should be EXCLUDED from auto-updates? [${DEFAULT_EXCL_CTIDS:-none}] ('none' = clear): " INPUT_EXCL_CTIDS
+    if [[ "${INPUT_EXCL_CTIDS}" == "none" ]]; then
+        EXCLUDED_CTIDS=""
+    elif [[ -n "${INPUT_EXCL_CTIDS}" ]]; then
+        EXCLUDED_CTIDS=$(echo "${INPUT_EXCL_CTIDS}" | xargs)
+    else
+        EXCLUDED_CTIDS="${DEFAULT_EXCL_CTIDS}"
+    fi
+    if [[ -n "${EXCLUDED_CTIDS}" ]]; then
+        msg_ok "Excluded LXC CTIDs (will be skipped): ${EXCLUDED_CTIDS}"
+    else
+        msg_ok "No LXC containers excluded (all running LXCs will be updated)"
+    fi
+
+    # 3b. VM Discovery & Selection
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   🖥️  Detected Virtual Machines (VMs) on this Host${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+    VMIDS=$(qm list 2>/dev/null | awk 'NR>1 {print $1}')
+    ALL_VMIDS_ARRAY=()
+    if [[ -z "${VMIDS}" ]]; then
+        msg_warn "No VMs found."
+    else
+        printf " %-6s | %-10s | %-22s | %-25s\n" "VMID" "Status" "Name" "QEMU Guest Agent (QGA)"
+        echo "--------+------------+------------------------+--------------------------"
+        for vmid in ${VMIDS}; do
+            ALL_VMIDS_ARRAY+=("$vmid")
+            status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
+            name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
+            agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
+            if [[ "$status" != "running" ]]; then
+                qga_state="VM stopped"
+            else
+                case "${agent_cfg}" in
+                    ""|0*)
+                        qga_state="Disabled in Proxmox"
+                        ;;
+                    *)
+                        if qm agent "$vmid" ping >/dev/null 2>&1; then
+                            qga_state="Active & reachable"
+                        else
+                            qga_state="Unreachable / missing"
+                        fi
+                        ;;
+                esac
+            fi
+            printf " %-6s | %-10s | %-22s | %-25s\n" "$vmid" "$status" "${name:-unknown}" "$qga_state"
+        done
+    fi
+
+    echo ""
+    DEFAULT_INCL_VMIDS="${INCLUDED_VMIDS:-}"
+    read -rp "Which VMIDs should be ACTIVELY updated via auto-update? [${DEFAULT_INCL_VMIDS:-none}] ('none' = clear): " INPUT_INCL_VMIDS
+    if [[ "${INPUT_INCL_VMIDS}" == "none" ]]; then
+        INCLUDED_VMIDS=""
+    elif [[ -n "${INPUT_INCL_VMIDS}" ]]; then
+        INCLUDED_VMIDS=$(echo "${INPUT_INCL_VMIDS}" | xargs)
+    else
+        INCLUDED_VMIDS="${DEFAULT_INCL_VMIDS}"
+    fi
+
+    EXCLUDED_VMIDS=""
+    for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
+        if [[ -z "$vmid" ]]; then
             continue
         fi
+        keep=0
+        for inc in $INCLUDED_VMIDS; do
+            if [[ "$vmid" == "$inc" ]]; then
+                keep=1
+                break
+            fi
+        done
+        if [[ $keep -eq 0 ]]; then
+            EXCLUDED_VMIDS="${EXCLUDED_VMIDS} ${vmid}"
+        fi
+    done
+    EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
 
-        read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
-        if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
-            msg_info "Rebooting VM ${vmid} for verification test"
-            qm stop "$vmid" >/dev/null
-            qm start "$vmid" >/dev/null
-            test_ok=0
-            for _ in $(seq 1 20); do
-                if qm agent "$vmid" ping >/dev/null 2>&1; then
-                    if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
-                        test_ok=1
-                        break
+    if [[ -n "${INCLUDED_VMIDS}" ]]; then
+        msg_ok "Active VMs (will be updated): ${INCLUDED_VMIDS}"
+        if [[ -n "${EXCLUDED_VMIDS}" ]]; then
+            msg_info "Excluded VMs (will be skipped): ${EXCLUDED_VMIDS}"
+        fi
+    else
+        msg_ok "No VMs selected for updates (all VMs will be skipped)"
+    fi
+
+    # 3c. Maintenance, Snapshots, Logs & Reboot Options
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   ⚙️  Maintenance, Snapshots, Logs & Reboot Options${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+    read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/n]: " ASK_SELF_UPDATE
+    if [[ "${ASK_SELF_UPDATE:-Y}" =~ ^[JjYy]$ ]]; then
+        SELF_UPDATE="true"
+        msg_ok "Automatic script self-update enabled"
+    else
+        SELF_UPDATE="false"
+        msg_info "Automatic script self-update disabled"
+    fi
+
+    EXT_BACKUP_STORAGES=$(pvesm status --content backup 2>/dev/null | awk 'NR>1 && $3=="active" && ($2=="pbs" || $2=="nfs" || $2=="cifs" || $2=="glusterfs") {print $1 " (" $2 ")"}' | xargs || true)
+    if [[ -n "${EXT_BACKUP_STORAGES}" ]]; then
+        msg_ok "External backup storage detected: ${EXT_BACKUP_STORAGES}"
+    else
+        msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
+    fi
+
+    read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/n]: " ASK_SNAP
+    if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
+        CREATE_SNAPSHOTS="true"
+        read -rp "How many 'pre-autoupdate' snapshots should be kept if an external backup storage exists? [${MAX_SNAPSHOTS:-3}]: " INPUT_MAX_SNAP
+        MAX_SNAPSHOTS="${INPUT_MAX_SNAP:-${MAX_SNAPSHOTS:-3}}"
+        if ! [[ "${MAX_SNAPSHOTS}" =~ ^[1-9][0-9]*$ ]]; then
+            MAX_SNAPSHOTS=3
+        fi
+        msg_ok "Pre-update snapshots enabled (keep last ${MAX_SNAPSHOTS} if external backup exists; auto-delete after successful update if local-only)"
+    else
+        CREATE_SNAPSHOTS="false"
+        MAX_SNAPSHOTS="0"
+        msg_info "Automatic pre-update snapshots disabled"
+    fi
+
+    read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/n]: " ASK_CLEANUP
+    if [[ "${ASK_CLEANUP:-Y}" =~ ^[JjYy]$ ]]; then
+        CLEANUP_CACHES="true"
+        msg_ok "Comprehensive post-update disk cleanup enabled (Host, LXCs & VMs)"
+    else
+        CLEANUP_CACHES="false"
+        msg_info "Post-update disk cleanup disabled"
+    fi
+
+    echo ""
+    echo -e " ${INFO} Log retention options for ${LOG_FILE}:"
+    echo "   1) Clear log before every update run (keep only latest run)"
+    echo "   2) Keep log entries from the last X days"
+    read -rp "   Choose log retention mode [1-2, default 1]: " LOG_MODE
+    if [[ "${LOG_MODE}" == "2" ]]; then
+        read -rp "   How many days of logs should be kept? [14]: " INPUT_LOG_DAYS
+        LOG_RETENTION_DAYS="${INPUT_LOG_DAYS:-14}"
+        if ! [[ "${LOG_RETENTION_DAYS}" =~ ^[1-9][0-9]*$ ]]; then
+            LOG_RETENTION_DAYS=14
+        fi
+        msg_ok "Log retention set to keep the last ${LOG_RETENTION_DAYS} days"
+    else
+        LOG_RETENTION_DAYS="0"
+        msg_ok "Log will be cleared before every update run"
+    fi
+
+    echo ""
+    read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/n]: " ASK_REBOOT
+    if [[ "${ASK_REBOOT:-Y}" =~ ^[JjYy]$ ]]; then
+        REBOOT_HOST_AFTER_UPDATE="true"
+        msg_ok "Full Proxmox host reboot after update run enabled"
+    else
+        REBOOT_HOST_AFTER_UPDATE="false"
+        msg_info "Automatic Proxmox host reboot disabled"
+    fi
+
+    MIN_FREE_DISK_MB="${MIN_FREE_DISK_MB:-2048}"
+    UPDATE_HOST="${UPDATE_HOST:-true}"
+    UPDATE_LXC_OS="${UPDATE_LXC_OS:-true}"
+    UPDATE_LXC_APPS="${UPDATE_LXC_APPS:-true}"
+    UPDATE_VMS="${UPDATE_VMS:-true}"
+
+    # 3d. Configure & verify selected VMs
+    if [[ -n "${INCLUDED_VMIDS}" ]]; then
+        echo ""
+        echo -e "${BL}---------------------------------------------------------------------${CL}"
+        echo -e "${BOLD}   🔧 Configuration & Verification of Selected VMs${CL}"
+        echo -e "${BL}---------------------------------------------------------------------${CL}"
+
+        GUEST_SCRIPT_B64=$(printf '%s\n' \
+            '#!/usr/bin/env bash' \
+            'CLEANUP="${1:-true}"' \
+            'exec </dev/null >/dev/null 2>&1' \
+            'rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log' \
+            'systemctl reset-failed pve-autoupdate.service 2>/dev/null' \
+            'systemd-run --no-block --unit=pve-autoupdate /bin/bash -c "
+                cleanup_common() {
+                    if command -v journalctl >/dev/null 2>&1; then
+                        journalctl --vacuum-time=7d >>/tmp/pve-vm-update.log 2>&1 || true
                     fi
+                    if command -v docker >/dev/null 2>&1; then
+                        docker image prune -af >>/tmp/pve-vm-update.log 2>&1 || true
+                        docker builder prune -af >>/tmp/pve-vm-update.log 2>&1 || true
+                    fi
+                }
+                if grep -qiE \"cachyos|arch\" /etc/os-release 2>/dev/null; then
+                    echo \"Detected: CachyOS / Arch Linux\" >/tmp/pve-vm-update.log 2>&1
+                    pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1
+                    rc=\$?
+                    if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
+                        if command -v paccache >/dev/null 2>&1; then
+                            paccache -rk1 >>/tmp/pve-vm-update.log 2>&1 || true
+                        else
+                            yes | pacman -Sc >>/tmp/pve-vm-update.log 2>&1 || true
+                        fi
+                        cleanup_common
+                    fi
+                    echo \$rc > /tmp/pve-vm-update.rc
+                elif grep -qiE \"debian|ubuntu\" /etc/os-release 2>/dev/null; then
+                    echo \"Detected: Debian / Ubuntu\" >/tmp/pve-vm-update.log 2>&1
+                    export DEBIAN_FRONTEND=noninteractive
+                    apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && \
+                    apt-get -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1
+                    rc=\$?
+                    if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
+                        apt-get autoremove --purge -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
+                        apt-get autoclean -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
+                        apt-get clean >>/tmp/pve-vm-update.log 2>&1 || true
+                        cleanup_common
+                    fi
+                    echo \$rc > /tmp/pve-vm-update.rc
+                elif grep -qiE \"fedora|rhel|rocky|almalinux\" /etc/os-release 2>/dev/null; then
+                    echo \"Detected: Fedora / RHEL\" >/tmp/pve-vm-update.log 2>&1
+                    dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1
+                    rc=\$?
+                    if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
+                        dnf autoremove -y -q >>/tmp/pve-vm-update.log 2>&1 || true
+                        dnf clean all -q >>/tmp/pve-vm-update.log 2>&1 || true
+                        cleanup_common
+                    fi
+                    echo \$rc > /tmp/pve-vm-update.rc
+                else
+                    echo \"Unsupported OS in VM – skipping.\" >/tmp/pve-vm-update.log 2>&1
+                    echo 0 > /tmp/pve-vm-update.rc
+                fi
+            "' \
+            'exit 0' | base64 -w 0)
+
+        for vmid in ${INCLUDED_VMIDS}; do
+            echo ""
+            msg_info "Checking configuration for VM ${vmid}"
+
+            agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
+            need_reboot=0
+            case "${agent_cfg}" in
+                ""|0*)
+                    msg_warn "QEMU Guest Agent is disabled in Proxmox VM hardware options for VM ${vmid}. Enabling it now"
+                    qm set "$vmid" --agent 1 >/dev/null
+                    msg_ok "QEMU Guest Agent enabled in Proxmox VM hardware options (VM reboot required)"
+                    need_reboot=1
+                    ;;
+                *)
+                    msg_ok "QEMU Guest Agent is enabled in Proxmox VM hardware options"
+                    ;;
+            esac
+
+            status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
+            if [[ "$status" != "running" ]]; then
+                msg_info "Starting VM ${vmid} to perform guest setup"
+                qm start "$vmid" >/dev/null
+                need_reboot=0
+            elif [[ $need_reboot -eq 1 ]]; then
+                msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
+                qm stop "$vmid" >/dev/null
+                qm start "$vmid" >/dev/null
+            fi
+
+            msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 45s)"
+            qga_ready=0
+            for _ in $(seq 1 15); do
+                if qm agent "$vmid" ping >/dev/null 2>&1; then
+                    qga_ready=1
+                    break
                 fi
                 sleep 3
             done
-            if [[ $test_ok -eq 1 ]]; then
-                msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!"
-            else
-                msg_err "Verification failed: VM ${vmid} did not respond in time after reboot."
+
+            if [[ $qga_ready -eq 0 ]]; then
+                msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS."
+                continue
             fi
-        fi
-    done
-fi
+            msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
 
-# ---------------------------------------------------------------------------
-# 4. Email Error Notification Setup & Verification (msmtp)
-# ---------------------------------------------------------------------------
-echo ""
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-echo -e "${BOLD}   📧 Email Alerting on Update Errors (SMTP / msmtp)${CL}"
-echo -e "${BL}---------------------------------------------------------------------${CL}"
-
-NOTIFY_ON_ERROR="false"
-NOTIFY_EMAIL=""
-
-read -rp "Do you want to configure email alerts when an update fails or reports warnings? [y/N]: " SETUP_EMAIL
-if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
-    if ! command -v msmtp >/dev/null 2>&1; then
-        msg_info "Installing msmtp and ca-certificates on Proxmox host"
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq msmtp msmtp-mta ca-certificates
-        msg_ok "msmtp installed"
-    else
-        msg_ok "msmtp is already installed"
-    fi
-
-    while true; do
-        echo ""
-        while true; do
-            read -rp "   Recipient Email Address (where alerts are sent): " NOTIFY_EMAIL
-            NOTIFY_EMAIL=$(echo "${NOTIFY_EMAIL}" | xargs)
-            if is_valid_email "${NOTIFY_EMAIL}"; then
-                msg_ok "Valid recipient email address: ${NOTIFY_EMAIL}"
-                break
+            msg_info "Installing local update script & systemd autostart in VM ${vmid}"
+            if qm guest exec "$vmid" -- /bin/bash -c "
+                mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
+                printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
+                systemctl daemon-reload
+                systemctl enable qemu-guest-agent >/dev/null 2>&1
+                echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
+                chmod +x /usr/local/bin/pve-vm-update.sh
+            " >/dev/null 2>&1; then
+                msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
             else
-                msg_err "Invalid email format '${NOTIFY_EMAIL}'. Please enter a valid address (e.g., user@example.com)."
+                msg_err "Failed to write files into VM ${vmid}"
+                continue
+            fi
+
+            read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
+            if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
+                msg_info "Rebooting VM ${vmid} for verification test"
+                qm stop "$vmid" >/dev/null
+                qm start "$vmid" >/dev/null
+                test_ok=0
+                for _ in $(seq 1 20); do
+                    if qm agent "$vmid" ping >/dev/null 2>&1; then
+                        if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
+                            test_ok=1
+                            break
+                        fi
+                    fi
+                    sleep 3
+                done
+                if [[ $test_ok -eq 1 ]]; then
+                    msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!"
+                else
+                    msg_err "Verification failed: VM ${vmid} did not respond in time after reboot."
+                fi
             fi
         done
+    fi
 
-        echo ""
-        echo -e " ${INFO} Select your outgoing SMTP email provider:"
-        echo "   1) Gmail / Google Workspace  (smtp.gmail.com, Port 587)"
-        echo "   2) GMX                       (mail.gmx.net, Port 587)"
-        echo "   3) Web.de                    (smtp.web.de, Port 587)"
-        echo "   4) Outlook / Microsoft 365   (smtp-mail.outlook.com, Port 587)"
-        echo "   5) Mailbox.org               (smtp.mailbox.org, Port 587)"
-        echo "   6) iCloud Mail               (smtp.mail.me.com, Port 587)"
-        echo "   7) Manual / Custom SMTP Server"
-        read -rp "   Choose provider [1-7]: " PROVIDER_CHOICE
+    # 3e. Email Error Notification Setup & Verification (msmtp)
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   📧 Email Alerting on Update Errors (SMTP / msmtp)${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
 
-        PROVIDER_HINT=""
-        case "${PROVIDER_CHOICE}" in
-            1)
-                SMTP_HOST="smtp.gmail.com"
-                SMTP_PORT="587"
-                PROVIDER_HINT="Note: Gmail requires a 16-character Google App Password (with 2FA enabled)."
-                ;;
-            2)
-                SMTP_HOST="mail.gmx.net"
-                SMTP_PORT="587"
-                PROVIDER_HINT="Note: Ensure POP3/IMAP/SMTP access is enabled in your GMX account settings."
-                ;;
-            3)
-                SMTP_HOST="smtp.web.de"
-                SMTP_PORT="587"
-                PROVIDER_HINT="Note: Ensure POP3/IMAP/SMTP access is enabled in your Web.de account settings."
-                ;;
-            4)
-                SMTP_HOST="smtp-mail.outlook.com"
-                SMTP_PORT="587"
-                ;;
-            5)
-                SMTP_HOST="smtp.mailbox.org"
-                SMTP_PORT="587"
-                ;;
-            6)
-                SMTP_HOST="smtp.mail.me.com"
-                SMTP_PORT="587"
-                PROVIDER_HINT="Note: iCloud requires an app-specific password generated at appleid.apple.com."
-                ;;
-            *)
-                read -rp "   SMTP Host (e.g., mail.yourdomain.com): " SMTP_HOST
-                read -rp "   SMTP Port [587]: " SMTP_PORT
-                SMTP_PORT="${SMTP_PORT:-587}"
-                ;;
-        esac
+    NOTIFY_ON_ERROR="false"
+    NOTIFY_EMAIL="${NOTIFY_EMAIL:-}"
 
-        msg_ok "SMTP server configured: ${SMTP_HOST} (Port ${SMTP_PORT})"
-        if [[ -n "${PROVIDER_HINT}" ]]; then
-            echo -e " ${INFO} ${YW}${PROVIDER_HINT}${CL}"
+    read -rp "Do you want to configure email alerts when an update fails or reports warnings? [y/N]: " SETUP_EMAIL
+    if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
+        if ! command -v msmtp >/dev/null 2>&1; then
+            msg_info "Installing msmtp and ca-certificates on Proxmox host"
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq msmtp msmtp-mta ca-certificates
+            msg_ok "msmtp installed"
+        else
+            msg_ok "msmtp is already installed"
         fi
 
-        read -rp "   SMTP Username (your sender email address): " SMTP_USER
-        SMTP_USER=$(echo "${SMTP_USER}" | xargs)
-        read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
-        echo ""
+        while true; do
+            echo ""
+            while true; do
+                read -rp "   Recipient Email Address [${NOTIFY_EMAIL}]: " INPUT_NOTIFY_EMAIL
+                NOTIFY_EMAIL=$(echo "${INPUT_NOTIFY_EMAIL:-${NOTIFY_EMAIL}}" | xargs)
+                if is_valid_email "${NOTIFY_EMAIL}"; then
+                    msg_ok "Valid recipient email address: ${NOTIFY_EMAIL}"
+                    break
+                else
+                    msg_err "Invalid email format '${NOTIFY_EMAIL}'. Please enter a valid address (e.g., user@example.com)."
+                fi
+            done
 
-        TLS_STARTTLS="on"
-        if [[ "${SMTP_PORT}" == "465" ]]; then
-            TLS_STARTTLS="off"
-        fi
+            echo ""
+            echo -e " ${INFO} Select your outgoing SMTP email provider:"
+            echo "   1) Gmail / Google Workspace  (smtp.gmail.com, Port 587)"
+            echo "   2) GMX                       (mail.gmx.net, Port 587)"
+            echo "   3) Web.de                    (smtp.web.de, Port 587)"
+            echo "   4) Outlook / Microsoft 365   (smtp-mail.outlook.com, Port 587)"
+            echo "   5) Mailbox.org               (smtp.mailbox.org, Port 587)"
+            echo "   6) iCloud Mail               (smtp.mail.me.com, Port 587)"
+            echo "   7) Manual / Custom SMTP Server"
+            read -rp "   Choose provider [1-7]: " PROVIDER_CHOICE
 
-        msg_info "Writing secure SMTP configuration to ${MSMTP_CONF}"
-        cat <<EOF > "${MSMTP_CONF}"
+            PROVIDER_HINT=""
+            case "${PROVIDER_CHOICE}" in
+                1)
+                    SMTP_HOST="smtp.gmail.com"
+                    SMTP_PORT="587"
+                    PROVIDER_HINT="Note: Gmail requires a 16-character Google App Password (with 2FA enabled)."
+                    ;;
+                2)
+                    SMTP_HOST="mail.gmx.net"
+                    SMTP_PORT="587"
+                    PROVIDER_HINT="Note: Ensure POP3/IMAP/SMTP access is enabled in your GMX account settings."
+                    ;;
+                3)
+                    SMTP_HOST="smtp.web.de"
+                    SMTP_PORT="587"
+                    PROVIDER_HINT="Note: Ensure POP3/IMAP/SMTP access is enabled in your Web.de account settings."
+                    ;;
+                4)
+                    SMTP_HOST="smtp-mail.outlook.com"
+                    SMTP_PORT="587"
+                    ;;
+                5)
+                    SMTP_HOST="smtp.mailbox.org"
+                    SMTP_PORT="587"
+                    ;;
+                6)
+                    SMTP_HOST="smtp.mail.me.com"
+                    SMTP_PORT="587"
+                    PROVIDER_HINT="Note: iCloud requires an app-specific password generated at appleid.apple.com."
+                    ;;
+                *)
+                    read -rp "   SMTP Host (e.g., mail.yourdomain.com): " SMTP_HOST
+                    read -rp "   SMTP Port [587]: " SMTP_PORT
+                    SMTP_PORT="${SMTP_PORT:-587}"
+                    ;;
+            esac
+
+            msg_ok "SMTP server configured: ${SMTP_HOST} (Port ${SMTP_PORT})"
+            if [[ -n "${PROVIDER_HINT}" ]]; then
+                echo -e " ${INFO} ${YW}${PROVIDER_HINT}${CL}"
+            fi
+
+            read -rp "   SMTP Username (your sender email address): " SMTP_USER
+            SMTP_USER=$(echo "${SMTP_USER}" | xargs)
+            read -rsp "   SMTP Password / App Password (input hidden): " SMTP_PASS
+            echo ""
+
+            TLS_STARTTLS="on"
+            if [[ "${SMTP_PORT}" == "465" ]]; then
+                TLS_STARTTLS="off"
+            fi
+
+            msg_info "Writing secure SMTP configuration to ${MSMTP_CONF}"
+            cat <<EOF > "${MSMTP_CONF}"
 defaults
 auth           on
 tls            on
@@ -539,67 +642,65 @@ from           ${SMTP_USER}
 user           ${SMTP_USER}
 password       ${SMTP_PASS}
 EOF
-        chown root:root "${MSMTP_CONF}"
-        chmod 600 "${MSMTP_CONF}"
-        unset SMTP_PASS
-        msg_ok "SMTP configuration saved securely (${MSMTP_CONF})"
+            chown root:root "${MSMTP_CONF}"
+            chmod 600 "${MSMTP_CONF}"
+            unset SMTP_PASS
+            msg_ok "SMTP configuration saved securely (${MSMTP_CONF})"
 
-        echo ""
-        msg_info "Sending test email to ${NOTIFY_EMAIL}"
-        TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
-        if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
-            "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
-            msg_ok "SMTP server accepted the test email!"
-            echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
-            read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
-            if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
-                NOTIFY_ON_ERROR="true"
-                rm -f /tmp/msmtp-test.log
-                msg_ok "Email delivery verified and enabled for server '${SERVER_NAME}'!"
-                break
+            echo ""
+            msg_info "Sending test email to ${NOTIFY_EMAIL}"
+            TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+            if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
+                "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
+                msg_ok "SMTP server accepted the test email!"
+                echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
+                read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
+                if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
+                    NOTIFY_ON_ERROR="true"
+                    rm -f /tmp/msmtp-test.log
+                    msg_ok "Email delivery verified and enabled for server '${SERVER_NAME}'!"
+                    break
+                else
+                    msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or settings)."
+                fi
             else
-                msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or settings)."
+                msg_err "Failed to send test email via SMTP!"
+                echo -e "${YW}--- Last SMTP Debug Output (/tmp/msmtp-test.log) ---${CL}"
+                tail -n 12 /tmp/msmtp-test.log || true
+                echo -e "${YW}----------------------------------------------------${CL}"
             fi
-        else
-            msg_err "Failed to send test email via SMTP!"
-            echo -e "${YW}--- Last SMTP Debug Output (/tmp/msmtp-test.log) ---${CL}"
-            tail -n 12 /tmp/msmtp-test.log || true
-            echo -e "${YW}----------------------------------------------------${CL}"
-        fi
 
-        rm -f /tmp/msmtp-test.log
-        read -rp "Do you want to re-enter the SMTP settings and try again? [Y/n]: " RETRY_MAIL
-        if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
-            NOTIFY_ON_ERROR="false"
-            msg_warn "Email alerting disabled due to unverified SMTP delivery."
-            break
-        fi
-    done
-else
-    msg_info "Email notifications skipped."
-fi
+            rm -f /tmp/msmtp-test.log
+            read -rp "Do you want to re-enter the SMTP settings and try again? [Y/n]: " RETRY_MAIL
+            if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
+                NOTIFY_ON_ERROR="false"
+                msg_warn "Email alerting disabled due to unverified SMTP delivery."
+                break
+            fi
+        done
+    else
+        msg_info "Email notifications skipped."
+    fi
 
-# ---------------------------------------------------------------------------
-# 5. Save configuration & set up cronjob
-# ---------------------------------------------------------------------------
-echo ""
-msg_info "Writing configuration to ${CONFIG_FILE}"
-cat <<EOF > "${CONFIG_FILE}"
+    # 3f. Write configuration file
+    echo ""
+    msg_info "Writing configuration to ${CONFIG_FILE}"
+    cat <<EOF > "${CONFIG_FILE}"
 # Proxmox Auto-Update Configuration
 # Generated on $(date '+%Y-%m-%d %H:%M:%S')
 
 # Friendly server identifier included in logs and email alerts
 SERVER_NAME="${SERVER_NAME}"
 
-# Automatically update scripts from GitHub before running updates (keeps config.env intact)
-SELF_UPDATE="${SELF_UPDATE}"
-
 # Email alerting settings (SMTP credentials are stored in /etc/msmtprc)
 NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"
 NOTIFY_EMAIL="${NOTIFY_EMAIL}"
 
+# Automatically update scripts from GitHub before running updates (keeps config.env intact)
+SELF_UPDATE="${SELF_UPDATE}"
+
 # Minimum free disk space in MB required on / before running updates
-MIN_FREE_DISK_MB="2048"
+MIN_FREE_DISK_MB="${MIN_FREE_DISK_MB}"
 
 # Log retention in days (0 = clear log before every run; >0 = keep entries from the last X days)
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS}"
@@ -608,7 +709,6 @@ LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS}"
 CREATE_SNAPSHOTS="${CREATE_SNAPSHOTS}"
 
 # Maximum number of 'pre-autoupdate-*' snapshots to retain when external backup storage exists
-# (If no external backup storage is configured, snapshots are removed immediately after successful updates)
 MAX_SNAPSHOTS="${MAX_SNAPSHOTS}"
 
 # Clean package caches, orphaned packages, old journals & unused Docker images after updates (true/false)
@@ -627,31 +727,39 @@ EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
 INCLUDED_VMIDS="${INCLUDED_VMIDS}"
 
 # Enable Proxmox VE host updates (true/false)
-UPDATE_HOST="true"
+UPDATE_HOST="${UPDATE_HOST}"
 
 # Enable silent OS updates inside LXC containers (true/false)
-UPDATE_LXC_OS="true"
+UPDATE_LXC_OS="${UPDATE_LXC_OS}"
 
 # Enable application updates inside LXC containers (true/false)
-UPDATE_LXC_APPS="true"
+UPDATE_LXC_APPS="${UPDATE_LXC_APPS}"
 
 # Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
-UPDATE_VMS="true"
+UPDATE_VMS="${UPDATE_VMS}"
 EOF
-msg_ok "Configuration saved (SERVER_NAME='${SERVER_NAME}', SNAPSHOTS='${CREATE_SNAPSHOTS}' [max ${MAX_SNAPSHOTS}], LOG_DAYS='${LOG_RETENTION_DAYS}', CLEANUP='${CLEANUP_CACHES}', REBOOT='${REBOOT_HOST_AFTER_UPDATE}')"
+    msg_ok "Configuration saved (${CONFIG_FILE})"
+fi
 
-read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
-if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
-    cat <<EOF > "${CRON_FILE}"
+# ---------------------------------------------------------------------------
+# 4. Ensure Cronjob is configured
+# ---------------------------------------------------------------------------
+if [[ "${USE_EXISTING_CONFIG}" == "true" && -f "${CRON_FILE}" ]]; then
+    msg_ok "Existing weekly cronjob preserved (${CRON_FILE})"
+else
+    read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
+    if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
+        cat <<EOF > "${CRON_FILE}"
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh
 EOF
-    chmod 644 "${CRON_FILE}"
-    msg_ok "Cronjob configured (${CRON_FILE})"
-else
-    rm -f "${CRON_FILE}"
-    msg_warn "Cronjob was not enabled."
+        chmod 644 "${CRON_FILE}"
+        msg_ok "Cronjob configured (${CRON_FILE})"
+    else
+        rm -f "${CRON_FILE}"
+        msg_warn "Cronjob was not enabled."
+    fi
 fi
 
 echo ""
@@ -661,6 +769,7 @@ echo -e "${BL}==================================================================
 echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
 echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
+echo -e " • Self-Update       : ${BOLD}${SELF_UPDATE}${CL}"
 echo -e " • Pre-Snapshots     : ${BOLD}${CREATE_SNAPSHOTS} (keep last ${MAX_SNAPSHOTS} if external backup exists)${CL}"
 echo -e " • Disk Cleanup      : ${BOLD}${CLEANUP_CACHES}${CL}"
 echo -e " • Log Retention     : ${BOLD}${LOG_RETENTION_DAYS} days (0 = clear before run)${CL}"
@@ -671,7 +780,7 @@ echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
 echo ""
 
 # ---------------------------------------------------------------------------
-# 6. Prompt: Run full system update now?
+# 5. Prompt: Run full system update now?
 # ---------------------------------------------------------------------------
 read -rp "Would you like to run a full update of the entire system right now? [y/N]: " RUN_NOW
 if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then

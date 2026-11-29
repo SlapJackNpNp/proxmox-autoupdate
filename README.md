@@ -14,8 +14,6 @@ Run this command as `root` on your Proxmox host:
 bash -c "$(curl -fsSL [https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh](https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh))"
 ```
 
----
-
 ## How It Works & Major-Upgrade Protection
 
 - **Proxmox Host (`update-host.sh`):** Runs `apt-get update && apt-get dist-upgrade`. Since `/etc/apt/sources.list` remains untouched and the major version of `pve-manager` is actively verified beforehand, only minor and security updates are installed.

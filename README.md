@@ -4,10 +4,10 @@ Automatisiertes Update-System für Proxmox VE Hosts, LXC-Container-Betriebssyste
 
 ## Installation (Einzeiler auf dem Proxmox-Host)
 
-Ersetze `<DEIN-GITHUB-USER>` durch deinen GitHub-Benutzernamen und führe den Befehl als `root` auf dem Proxmox-Host aus:
+Führe den Befehl als `root` auf dem Proxmox-Host aus:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/<DEIN-GITHUB-USER>/proxmox-autoupdate/main/install.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/SlapJackNpNp/proxmox-autoupdate/main/install.sh)"
 ```
 
 ## Funktionsweise & Sicherheit gegen Major-Upgrades

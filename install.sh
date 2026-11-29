@@ -151,7 +151,7 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Reboot Host After Update" "${REBOOT_HOST_AFTER_UPDATE}"
     printf " • %-24s : %s (%s)\n" "Email Error Alerts" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}"
     echo ""
-    read -rp "Keep and apply these existing settings? [Y/n]: " KEEP_CFG
+    read -rp "Keep and apply these existing settings? [Y/N]: " KEEP_CFG
     if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
         USE_EXISTING_CONFIG="true"
         msg_ok "Existing configuration confirmed and retained!"
@@ -308,7 +308,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     echo -e "${BOLD}   ⚙️  Maintenance, Snapshots, Logs & Reboot Options${CL}"
     echo -e "${BL}---------------------------------------------------------------------${CL}"
 
-    read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/n]: " ASK_SELF_UPDATE
+    read -rp "Automatically update the Proxmox Auto-Update scripts from GitHub before each run (keeps config.env)? [Y/N]: " ASK_SELF_UPDATE
     if [[ "${ASK_SELF_UPDATE:-Y}" =~ ^[JjYy]$ ]]; then
         SELF_UPDATE="true"
         msg_ok "Automatic script self-update enabled"
@@ -324,7 +324,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_warn "No external backup storage (PBS/NFS/CIFS) detected – snapshots exist only locally!"
     fi
 
-    read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/n]: " ASK_SNAP
+    read -rp "Create automatic 'pre-autoupdate' snapshots before updating LXCs/VMs? [Y/N]: " ASK_SNAP
     if [[ "${ASK_SNAP:-Y}" =~ ^[JjYy]$ ]]; then
         CREATE_SNAPSHOTS="true"
         read -rp "How many 'pre-autoupdate' snapshots should be kept if an external backup storage exists? [${MAX_SNAPSHOTS:-3}]: " INPUT_MAX_SNAP
@@ -339,7 +339,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_info "Automatic pre-update snapshots disabled"
     fi
 
-    read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/n]: " ASK_CLEANUP
+    read -rp "Clean package caches, orphaned packages, old journals & unused Docker images after updates? [Y/N]: " ASK_CLEANUP
     if [[ "${ASK_CLEANUP:-Y}" =~ ^[JjYy]$ ]]; then
         CLEANUP_CACHES="true"
         msg_ok "Comprehensive post-update disk cleanup enabled (Host, LXCs & VMs)"
@@ -366,7 +366,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     fi
 
     echo ""
-    read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/n]: " ASK_REBOOT
+    read -rp "Reboot the entire Proxmox host automatically after updates complete? [Y/N]: " ASK_REBOOT
     if [[ "${ASK_REBOOT:-Y}" =~ ^[JjYy]$ ]]; then
         REBOOT_HOST_AFTER_UPDATE="true"
         msg_ok "Full Proxmox host reboot after update run enabled"
@@ -507,7 +507,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
                 continue
             fi
 
-            read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/n]: " DO_VM_TEST
+            read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/N]: " DO_VM_TEST
             if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
                 msg_info "Rebooting VM ${vmid} for verification test"
                 qm stop "$vmid" >/dev/null
@@ -540,7 +540,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     NOTIFY_ON_ERROR="false"
     NOTIFY_EMAIL="${NOTIFY_EMAIL:-}"
 
-    read -rp "Do you want to configure email alerts when an update fails or reports warnings? [y/N]: " SETUP_EMAIL
+    read -rp "Do you want to configure email alerts when an update fails or reports warnings? [Y/N]: " SETUP_EMAIL
     if [[ "${SETUP_EMAIL:-N}" =~ ^[JjYy]$ ]]; then
         if ! command -v msmtp >/dev/null 2>&1; then
             msg_info "Installing msmtp and ca-certificates on Proxmox host"
@@ -654,7 +654,7 @@ EOF
                 "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
                 msg_ok "SMTP server accepted the test email!"
                 echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
-                read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
+                read -rp "Did the test email arrive in your inbox? [Y/N]: " MAIL_ARRIVED
                 if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
                     NOTIFY_ON_ERROR="true"
                     rm -f /tmp/msmtp-test.log
@@ -671,7 +671,7 @@ EOF
             fi
 
             rm -f /tmp/msmtp-test.log
-            read -rp "Do you want to re-enter the SMTP settings and try again? [Y/n]: " RETRY_MAIL
+            read -rp "Do you want to re-enter the SMTP settings and try again? [Y/N]: " RETRY_MAIL
             if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
                 NOTIFY_ON_ERROR="false"
                 msg_warn "Email alerting disabled due to unverified SMTP delivery."
@@ -747,7 +747,7 @@ fi
 if [[ "${USE_EXISTING_CONFIG}" == "true" && -f "${CRON_FILE}" ]]; then
     msg_ok "Existing weekly cronjob preserved (${CRON_FILE})"
 else
-    read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
+    read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/N]: " ENABLE_CRON
     if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
         cat <<EOF > "${CRON_FILE}"
 SHELL=/bin/bash
@@ -782,7 +782,7 @@ echo ""
 # ---------------------------------------------------------------------------
 # 5. Prompt: Run full system update now?
 # ---------------------------------------------------------------------------
-read -rp "Would you like to run a full update of the entire system right now? [y/N]: " RUN_NOW
+read -rp "Would you like to run a full update of the entire system right now? [Y/N]: " RUN_NOW
 if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then
     echo ""
     msg_info "Starting full system update (Proxmox Host, LXCs, Apps & selected VMs)"

@@ -29,6 +29,7 @@ SELF_UPDATE="${SELF_UPDATE:-true}"
 SERVER_NAME="${SERVER_NAME:-$(hostname)}"
 NOTIFY_EMAIL="${NOTIFY_EMAIL:-}"
 NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR:-false}"
+NOTIFY_MODE="${NOTIFY_MODE:-errors}"
 MIN_FREE_DISK_MB="${MIN_FREE_DISK_MB:-2048}"
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-0}"
 REBOOT_HOST_AFTER_UPDATE="${REBOOT_HOST_AFTER_UPDATE:-false}"
@@ -107,32 +108,50 @@ trap 'rm -f "${RUN_LOG}"' EXIT
 
 HAS_ERROR=0
 
-send_error_email() {
-    if [[ "${NOTIFY_ON_ERROR}" == "true" && -n "${NOTIFY_EMAIL}" ]]; then
-        if command -v msmtp >/dev/null 2>&1; then
-            local sender_addr error_lines
-            sender_addr=$(awk '/^from[[:space:]]+/ {print $2; exit}' /etc/msmtprc 2>/dev/null || true)
-            error_lines=$(grep -iE -C 2 "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${RUN_LOG}" | tail -n 60 || true)
-            {
-                echo "To: ${NOTIFY_EMAIL}"
-                if [[ -n "${sender_addr}" ]]; then
-                    echo "From: \"${SERVER_NAME}\" <${sender_addr}>"
-                fi
-                echo "Subject: [Proxmox Auto-Update][${SERVER_NAME}] Update error or warning detected"
-                echo "Content-Type: text/plain; charset=UTF-8"
-                echo ""
-                echo "Server: ${SERVER_NAME} ($(hostname -f 2>/dev/null || hostname))"
-                echo "Date:   $(date '+%Y-%m-%d %H:%M:%S')"
-                echo ""
-                echo "An error or warning occurred during the automated update run."
-                echo ""
-                echo "--- Relevant Log Excerpt ---"
-                echo "${error_lines}"
-                echo ""
-                echo "Full log available on the host at: ${LOG_FILE}"
-            } | msmtp "${NOTIFY_EMAIL}"
-        fi
+send_notification_email() {
+    local status_flag="$1"
+    if [[ "${NOTIFY_ON_ERROR}" != "true" || -z "${NOTIFY_EMAIL}" ]]; then
+        return 0
     fi
+    if [[ "${status_flag}" -eq 0 && "${NOTIFY_MODE}" != "always" ]]; then
+        return 0
+    fi
+    if ! command -v msmtp >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local sender_addr subject_tag body_intro log_excerpt
+    sender_addr=$(awk '/^from[[:space:]]+/ {print $2; exit}' /etc/msmtprc 2>/dev/null || true)
+
+    if [[ "${status_flag}" -eq 1 ]]; then
+        subject_tag="ERROR / WARNING"
+        body_intro="An error or warning occurred during the automated update run."
+        log_excerpt=$(grep -iE -C 2 "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${RUN_LOG}" | tail -n 60 || true)
+    else
+        subject_tag="OK"
+        body_intro="All scheduled Proxmox host, LXC container, application, and VM updates completed successfully without errors."
+        log_excerpt=$(cat "${RUN_LOG}")
+    fi
+
+    {
+        echo "To: ${NOTIFY_EMAIL}"
+        if [[ -n "${sender_addr}" ]]; then
+            echo "From: \"${SERVER_NAME}\" <${sender_addr}>"
+        fi
+        echo "Subject: [Proxmox Auto-Update][${SERVER_NAME}][${subject_tag}] Update Run Summary"
+        echo "Content-Type: text/plain; charset=UTF-8"
+        echo ""
+        echo "Server: ${SERVER_NAME} ($(hostname -f 2>/dev/null || hostname))"
+        echo "Status: ${subject_tag}"
+        echo "Date:   $(date '+%Y-%m-%d %H:%M:%S')"
+        echo ""
+        echo "${body_intro}"
+        echo ""
+        echo "--- Update Run Log ---"
+        echo "${log_excerpt}"
+        echo ""
+        echo "Full log available on the host at: ${LOG_FILE}"
+    } | msmtp "${NOTIFY_EMAIL}"
 }
 
 # ---------------------------------------------------------------------------
@@ -192,9 +211,7 @@ if grep -qiE "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${
     HAS_ERROR=1
 fi
 
-if [[ "${HAS_ERROR}" -eq 1 ]]; then
-    send_error_email
-fi
+send_notification_email "${HAS_ERROR}"
 
 # ---------------------------------------------------------------------------
 # 4. Optional Proxmox Host Reboot

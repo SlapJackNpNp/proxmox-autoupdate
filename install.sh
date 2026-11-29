@@ -81,9 +81,11 @@ else
             detected=$(pct exec "$ctid" -- /bin/sh -c '
                 found=""
                 command -v docker >/dev/null 2>&1 && found="${found}Docker "
-                [ -d /srv/homeassistant ] || pgrep -f "homeassistant" >/dev/null 2>&1 && found="${found}HomeAssistant "
-                [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ] && found="${found}Nextcloud "
+                if [ -d /srv/homeassistant ] || pgrep -f "[h]omeassistant" >/dev/null 2>&1; then found="${found}HomeAssistant "; fi
+                if [ -f /var/www/nextcloud/occ ] || [ -f /var/www/html/nextcloud/occ ]; then found="${found}Nextcloud "; fi
                 systemctl is-active pihole-FTL >/dev/null 2>&1 && found="${found}Pi-hole "
+                if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then found="${found}evcc "; fi
+                if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then found="${found}AdGuardHome "; fi
                 echo "$found"
             ' 2>/dev/null || true)
             apps="${detected:-Standard OS}"
@@ -116,7 +118,7 @@ else
         agent_cfg=$(qm config "$vmid" 2>/dev/null | grep -E "^agent:" || true)
         if [[ "$status" != "running" ]]; then
             qga_state="VM stopped"
-        elif [[ -z "$agent_cfg" \vert{}\vert{} "$agent_cfg" == *"0"* ]]; then
+        elif [[ -z "$agent_cfg" \vert{}\vert{} "$agent_cfg" =~ ^agent:[[:space:]]*0 ]]; then
             qga_state="Disabled in Proxmox"
         elif qm agent "$vmid" ping >/dev/null 2>&1; then
             qga_state="Active & reachable"
@@ -194,23 +196,5 @@ GScript
         # 2a. Check & enable Proxmox VM option agent: 1
         agent_cfg=$(qm config "$vmid" 2>/dev/null | grep -E "^agent:" || true)
         need_reboot=0
-        if [[ -z "$agent_cfg" \vert{}\vert{} "$agent_cfg" == *"0"* ]]; then
-            msg_warn "QEMU Guest Agent is disabled in Proxmox for VM ${vmid}. Enabling agent=1"
-            qm set "$vmid" --agent 1 >/dev/null
-            msg_ok "Proxmox option 'agent: 1' enabled (VM reboot required)"
-            need_reboot=1
-        else
-            msg_ok "Proxmox option 'agent: 1' is active"
-        fi
-
-        status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
-        if [[ "$status" != "running" ]]; then
-            msg_info "Starting VM ${vmid} to perform guest setup"
-            qm start "$vmid" >/dev/null
-            need_reboot=0
-        elif [[ $need_reboot -eq 1 ]]; then
-            msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
-            qm stop "$vmid" >/dev/null && qm start "$vmid" >/dev/null
-        fi
-
-        # 2b. Wait for QGA ping
+        if [[ -z "$agent_cfg" \vert{}\vert{} "$agent_cfg" =~ ^agent:[[:space:]]*0 ]]; then
+            msg_warn "QEMU Guest Agent is disabled in Proxmox for VM ${vm

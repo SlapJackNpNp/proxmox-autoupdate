@@ -21,14 +21,14 @@ CROSS="${RD}✖️${CL}"
 INFO="${BL}ℹ️${CL}"
 WARN="${YW}⚠️${CL}"
 
-msg_info() { echo -e " ${INFO}${BL}$1...${CL}"; }
-msg_ok()   { echo -e " ${CM}${GN}$1${CL}"; }
-msg_warn() { echo -e " ${WARN}${YW}$1${CL}"; }
-msg_err()  { echo -e " ${CROSS}${RD}$1${CL}"; }
+msg_info() { echo -e " ${INFO} ${BL}$1...${CL}"; }
+msg_ok()   { echo -e " ${CM} ${GN}$1${CL}"; }
+msg_warn() { echo -e " ${WARN} ${YW}$1${CL}"; }
+msg_err()  { echo -e " ${CROSS} ${RD}$1${CL}"; }
 
 is_valid_email() {
     local email="$1"
-    if [[ "$email" =~ ^[A-Za-z0-9._\%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+    if [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
         return 0
     fi
     return 1
@@ -179,7 +179,7 @@ for vmid in "${ALL_VMIDS_ARRAY[@]:-}"; do
         fi
     done
     if [[ $keep -eq 0 ]]; then
-        EXCLUDED_VMIDS="${EXCLUDED_VMIDS}${vmid}"
+        EXCLUDED_VMIDS="${EXCLUDED_VMIDS} ${vmid}"
     fi
 done
 EXCLUDED_VMIDS=$(echo "${EXCLUDED_VMIDS}" | xargs)
@@ -237,7 +237,7 @@ fi
 
 # 2c. Log retention policy
 echo ""
-echo -e " ${INFO} Log retention options for${LOG_FILE}:"
+echo -e " ${INFO} Log retention options for ${LOG_FILE}:"
 echo "   1) Clear log before every update run (keep only latest run)"
 echo "   2) Keep log entries from the last X days"
 read -rp "   Choose log retention mode [1-2, default 1]: " LOG_MODE
@@ -537,4 +537,135 @@ EOF
         echo ""
         msg_info "Sending test email to ${NOTIFY_EMAIL}"
         TEST_TIME=$(date '+%Y-%m-%d %H:%M:%S')
-        if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error
+        if printf "To: %s\nFrom: \"%s\" <%s>\nSubject: [Proxmox Auto-Update][%s] Test Notification\nContent-Type: text/plain; charset=UTF-8\n\nHello,\n\nThis is an automated test email from your Proxmox Auto-Update Suite.\n\nServer Name : %s\nHostname    : %s\nTimestamp   : %s\n\nIf you can read this message, error notifications are working properly!\n" \
+            "${NOTIFY_EMAIL}" "${SERVER_NAME}" "${SMTP_USER}" "${SERVER_NAME}" "${SERVER_NAME}" "$(hostname -f 2>/dev/null || hostname)" "${TEST_TIME}" | msmtp -v "${NOTIFY_EMAIL}" >/tmp/msmtp-test.log 2>&1; then
+            msg_ok "SMTP server accepted the test email!"
+            echo -e " ${INFO} Please check your inbox (and spam folder) for ${BOLD}${NOTIFY_EMAIL}${CL}."
+            read -rp "Did the test email arrive in your inbox? [Y/n]: " MAIL_ARRIVED
+            if [[ "${MAIL_ARRIVED:-Y}" =~ ^[JjYy]$ ]]; then
+                NOTIFY_ON_ERROR="true"
+                rm -f /tmp/msmtp-test.log
+                msg_ok "Email delivery verified and enabled for server '${SERVER_NAME}'!"
+                break
+            else
+                msg_warn "Email was sent by SMTP, but not confirmed in inbox (check spam folder or settings)."
+            fi
+        else
+            msg_err "Failed to send test email via SMTP!"
+            echo -e "${YW}--- Last SMTP Debug Output (/tmp/msmtp-test.log) ---${CL}"
+            tail -n 12 /tmp/msmtp-test.log || true
+            echo -e "${YW}----------------------------------------------------${CL}"
+        fi
+
+        rm -f /tmp/msmtp-test.log
+        read -rp "Do you want to re-enter the SMTP settings and try again? [Y/n]: " RETRY_MAIL
+        if [[ ! "${RETRY_MAIL:-Y}" =~ ^[JjYy]$ ]]; then
+            NOTIFY_ON_ERROR="false"
+            msg_warn "Email alerting disabled due to unverified SMTP delivery."
+            break
+        fi
+    done
+else
+    msg_info "Email notifications skipped."
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Save configuration & set up cronjob
+# ---------------------------------------------------------------------------
+echo ""
+msg_info "Writing configuration to ${CONFIG_FILE}"
+cat <<EOF > "${CONFIG_FILE}"
+# Proxmox Auto-Update Configuration
+# Generated on $(date '+%Y-%m-%d %H:%M:%S')
+
+# Friendly server identifier included in logs and email alerts
+SERVER_NAME="${SERVER_NAME}"
+
+# Email alerting settings (SMTP credentials are stored in /etc/msmtprc)
+NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"
+NOTIFY_EMAIL="${NOTIFY_EMAIL}"
+
+# Minimum free disk space in MB required on / before running updates
+MIN_FREE_DISK_MB="2048"
+
+# Log retention in days (0 = clear log before every run; >0 = keep entries from the last X days)
+LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS}"
+
+# Create timestamped 'pre-autoupdate-*' snapshots before updating LXCs/VMs (true/false)
+CREATE_SNAPSHOTS="${CREATE_SNAPSHOTS}"
+
+# Maximum number of 'pre-autoupdate-*' snapshots to retain when external backup storage exists
+# (If no external backup storage is configured, snapshots are removed immediately after successful updates)
+MAX_SNAPSHOTS="${MAX_SNAPSHOTS}"
+
+# Clean package caches, orphaned packages, old journals & unused Docker images after updates (true/false)
+CLEANUP_CACHES="${CLEANUP_CACHES}"
+
+# Reboot the entire Proxmox host automatically after all updates finish (true/false)
+REBOOT_HOST_AFTER_UPDATE="${REBOOT_HOST_AFTER_UPDATE}"
+
+# Container IDs to exclude completely from OS and app updates (space-separated)
+EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
+
+# VM IDs to exclude completely from updates (space-separated)
+EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
+
+# Actively managed VM IDs (informational reference)
+INCLUDED_VMIDS="${INCLUDED_VMIDS}"
+
+# Enable Proxmox VE host updates (true/false)
+UPDATE_HOST="true"
+
+# Enable silent OS updates inside LXC containers (true/false)
+UPDATE_LXC_OS="true"
+
+# Enable application updates inside LXC containers (true/false)
+UPDATE_LXC_APPS="true"
+
+# Enable VM updates (incl. CachyOS / Arch / Debian / Ubuntu / Fedora) via QEMU Guest Agent (true/false)
+UPDATE_VMS="true"
+EOF
+msg_ok "Configuration saved (SERVER_NAME='${SERVER_NAME}', SNAPSHOTS='${CREATE_SNAPSHOTS}' [max ${MAX_SNAPSHOTS}], LOG_DAYS='${LOG_RETENTION_DAYS}', CLEANUP='${CLEANUP_CACHES}', REBOOT='${REBOOT_HOST_AFTER_UPDATE}')"
+
+read -rp "Enable automatic cronjob (every Sunday at 03:00 AM)? [Y/n]: " ENABLE_CRON
+if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
+    cat <<EOF > "${CRON_FILE}"
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh
+EOF
+    chmod 644 "${CRON_FILE}"
+    msg_ok "Cronjob configured (${CRON_FILE})"
+else
+    rm -f "${CRON_FILE}"
+    msg_warn "Cronjob was not enabled."
+fi
+
+echo ""
+echo -e "${BL}=====================================================================${CL}"
+echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}"
+echo -e "${BL}=====================================================================${CL}"
+echo -e " • Server Name       : ${BOLD}${SERVER_NAME}${CL}"
+echo -e " • Install Path      : ${BOLD}${INSTALL_DIR}${CL}"
+echo -e " • Configuration     : ${BOLD}${CONFIG_FILE}${CL}"
+echo -e " • Pre-Snapshots     : ${BOLD}${CREATE_SNAPSHOTS} (keep last ${MAX_SNAPSHOTS} if external backup exists)${CL}"
+echo -e " • Disk Cleanup      : ${BOLD}${CLEANUP_CACHES}${CL}"
+echo -e " • Log Retention     : ${BOLD}${LOG_RETENTION_DAYS} days (0 = clear before run)${CL}"
+echo -e " • Host Reboot After : ${BOLD}${REBOOT_HOST_AFTER_UPDATE}${CL}"
+echo -e " • Email Alerts      : ${BOLD}${NOTIFY_ON_ERROR} (${NOTIFY_EMAIL:-disabled})${CL}"
+echo -e " • Log File          : ${BOLD}${LOG_FILE}${CL}"
+echo -e " • Manual Execution  : ${BOLD}${INSTALL_DIR}/run-all-updates.sh${CL}"
+echo ""
+
+# ---------------------------------------------------------------------------
+# 6. Prompt: Run full system update now?
+# ---------------------------------------------------------------------------
+read -rp "Would you like to run a full update of the entire system right now? [y/N]: " RUN_NOW
+if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then
+    echo ""
+    msg_info "Starting full system update (Proxmox Host, LXCs, Apps & selected VMs)"
+    "${INSTALL_DIR}/run-all-updates.sh"
+    msg_ok "Full system update completed!"
+else
+    msg_info "All set. You can trigger the update anytime via '${INSTALL_DIR}/run-all-updates.sh'."
+fi

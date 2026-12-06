@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_4"
+SCRIPT_VERSION="261206_5"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -41,6 +41,31 @@ is_valid_email() {
         return 0
     fi
     return 1
+}
+
+is_valid_aur_map() {
+    local map_val="$1"
+    [[ -z "${map_val}" ]] && return 0
+    local item
+    for item in ${map_val}; do
+        if ! [[ "${item}" =~ ^[0-9]+:[A-Za-z0-9._-]+(:(paru|yay))?$ ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+upsert_config_kv() {
+    local key="$1"
+    local val="$2"
+    local file="$3"
+    local escaped_val
+    escaped_val=$(printf '%s' "${val}" | sed 's/[&/\]/\\&/g')
+    if grep -qE "^${key}=" "${file}"; then
+        sed -i "s|^${key}=.*|${key}=\"${escaped_val}\"|" "${file}"
+    else
+        printf '%s="%s"\n' "${key}" "${val}" >> "${file}"
+    fi
 }
 
 is_appliance_vm() {
@@ -455,18 +480,18 @@ process_vm_for_setup() {
         qm start "$vmid" >/dev/null
     fi
 
-    msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 60s)" >&2
+    msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 20s)" >&2
     local qga_ready=0
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 10); do
         if qm agent "$vmid" ping >/dev/null 2>&1; then
             qga_ready=1
             break
         fi
-        sleep 3
+        sleep 2
     done
 
     if [[ $qga_ready -eq 0 ]]; then
-        msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS." >&2
+        msg_err "QGA in VM ${vmid} is not responding. Ensure 'qemu-guest-agent' is installed & running inside the guest OS." >&2
         restore_vm_state "$vmid" "$started_by_us"
         return 0
     fi
@@ -488,14 +513,14 @@ process_vm_for_setup() {
             qm stop "$vmid" >/dev/null
             qm start "$vmid" >/dev/null
             local test_ok=0
-            for _ in $(seq 1 20); do
+            for _ in $(seq 1 15); do
                 if qm agent "$vmid" ping >/dev/null 2>&1; then
                     if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
                         test_ok=1
                         break
                     fi
                 fi
-                sleep 3
+                sleep 2
             done
             if [[ $test_ok -eq 1 ]]; then
                 msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!" >&2
@@ -679,6 +704,12 @@ if [[ -f "${CONFIG_FILE}" ]]; then
         source "${CONFIG_FILE}" 2>/dev/null || true
         set +a
 
+        if [[ -v ARCH_AUR_USERS ]] && ! is_valid_aur_map "${ARCH_AUR_USERS}"; then
+            msg_warn "Existing ARCH_AUR_USERS contains invalid/corrupted text – resetting for re-detection."
+            ARCH_AUR_USERS=""
+            missing_new+=("ARCH_AUR_USERS(reset)")
+        fi
+
         for var in "${CORE_NON_EMPTY[@]}"; do
             if [[ -z "${!var:-}" ]]; then
                 missing_core+=("$var")
@@ -823,30 +854,23 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
                 fi
             fi
 
-            if [[ ! -v ARCH_AUR_USERS ]]; then
-                ARCH_AUR_USERS=""
+            if [[ -z "${ARCH_AUR_USERS:-}" ]]; then
+                NEW_AUR_MAP=""
                 for vmid in ${INCLUDED_VMIDS:-}; do
-                    aur_entry=$(process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS}" "true" "false")
+                    aur_entry=$(process_vm_for_setup "${vmid}" "" "true" "false")
                     if [[ -n "${aur_entry}" ]]; then
-                        ARCH_AUR_USERS="${ARCH_AUR_USERS} ${aur_entry}"
+                        NEW_AUR_MAP="${NEW_AUR_MAP} ${aur_entry}"
                     fi
                 done
-                ARCH_AUR_USERS=$(echo "${ARCH_AUR_USERS}" | xargs)
+                ARCH_AUR_USERS=$(echo "${NEW_AUR_MAP}" | xargs)
             fi
 
-            for kv in \
-                "NOTIFY_MODE=\"${NOTIFY_MODE}\"" \
-                "CREATE_VZDUMP=\"${CREATE_VZDUMP}\"" \
-                "BACKUP_STORAGE_ID=\"${BACKUP_STORAGE_ID:-}\"" \
-                "BACKUP_PRUNE_RULE=\"${BACKUP_PRUNE_RULE:-}\"" \
-                "AUTO_START_STOPPED_VMS=\"${AUTO_START_STOPPED_VMS}\"" \
-                "ARCH_AUR_USERS=\"${ARCH_AUR_USERS:-}\""
-            do
-                key="${kv%%=*}"
-                if ! grep -qE "^${key}=" "${CONFIG_FILE}"; then
-                    echo "${kv}" >> "${CONFIG_FILE}"
-                fi
-            done
+            upsert_config_kv "NOTIFY_MODE" "${NOTIFY_MODE}" "${CONFIG_FILE}"
+            upsert_config_kv "CREATE_VZDUMP" "${CREATE_VZDUMP}" "${CONFIG_FILE}"
+            upsert_config_kv "BACKUP_STORAGE_ID" "${BACKUP_STORAGE_ID:-}" "${CONFIG_FILE}"
+            upsert_config_kv "BACKUP_PRUNE_RULE" "${BACKUP_PRUNE_RULE:-}" "${CONFIG_FILE}"
+            upsert_config_kv "AUTO_START_STOPPED_VMS" "${AUTO_START_STOPPED_VMS}" "${CONFIG_FILE}"
+            upsert_config_kv "ARCH_AUR_USERS" "${ARCH_AUR_USERS:-}" "${CONFIG_FILE}"
             msg_ok "New options saved to ${CONFIG_FILE}; existing settings preserved!"
         else
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
@@ -855,12 +879,15 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
         read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
         if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
             USE_EXISTING_CONFIG="true"
+            UPDATED_AUR_MAP=""
             for vmid in ${INCLUDED_VMIDS:-}; do
                 aur_entry=$(process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS:-}" "true" "false")
                 if [[ -n "${aur_entry}" ]]; then
-                    ARCH_AUR_USERS="${aur_entry}"
+                    UPDATED_AUR_MAP="${UPDATED_AUR_MAP} ${aur_entry}"
                 fi
             done
+            ARCH_AUR_USERS=$(echo "${UPDATED_AUR_MAP}" | xargs)
+            upsert_config_kv "ARCH_AUR_USERS" "${ARCH_AUR_USERS:-}" "${CONFIG_FILE}"
             msg_ok "Existing configuration confirmed and retained!"
         else
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
@@ -966,7 +993,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
                         ;;
                     *)
                         qga_ping_ok=0
-                        for _ in $(seq 1 10); do
+                        for _ in $(seq 1 8); do
                             if qm agent "$vmid" ping >/dev/null 2>&1; then
                                 qga_ping_ok=1
                                 break

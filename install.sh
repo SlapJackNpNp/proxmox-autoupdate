@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261129_4"
+SCRIPT_VERSION="261206_1"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -569,7 +569,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             msg_ok "No LXC containers excluded (all running LXCs will be updated)"
         fi
     fi
-    
+
     # -----------------------------------------------------------------------
     # 3c. VM Discovery & Selection
     # -----------------------------------------------------------------------
@@ -847,15 +847,28 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
                         docker builder prune -af >>/tmp/pve-vm-update.log 2>&1 || true
                     fi
                 }
+                detect_aur_user() {
+                    awk -F: '\''\$3 >= 1000 && \$1 != \"nobody\" {print \$1; exit}'\'' /etc/passwd 2>/dev/null || true
+                }
                 if grep -qiE \"cachyos|arch\" /etc/os-release 2>/dev/null; then
                     echo \"Detected: CachyOS / Arch Linux\" >/tmp/pve-vm-update.log 2>&1
                     pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1
                     rc=\$?
+                    AUR_USER=\$(detect_aur_user)
+                    if command -v paru >/dev/null 2>&1 && [ -n \"\$AUR_USER\" ]; then
+                        AUR_HOME=\$(getent passwd \"\$AUR_USER\" 2>/dev/null | cut -d: -f6)
+                        echo \"Running AUR updates via paru (\$AUR_USER)...\" >>/tmp/pve-vm-update.log 2>&1
+                        runuser -u \"\$AUR_USER\" -- env HOME=\"\$AUR_HOME\" paru -Sua --noconfirm >>/tmp/pve-vm-update.log 2>&1 || true
+                    fi
                     if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
                         if command -v paccache >/dev/null 2>&1; then
                             paccache -rk1 >>/tmp/pve-vm-update.log 2>&1 || true
                         else
                             yes | pacman -Sc >>/tmp/pve-vm-update.log 2>&1 || true
+                        fi
+                        if command -v paru >/dev/null 2>&1 && [ -n \"\$AUR_USER\" ]; then
+                            AUR_HOME=\$(getent passwd \"\$AUR_USER\" 2>/dev/null | cut -d: -f6)
+                            runuser -u \"\$AUR_USER\" -- env HOME=\"\$AUR_HOME\" paru -Scc --noconfirm >>/tmp/pve-vm-update.log 2>&1 || true
                         fi
                         cleanup_common
                     fi

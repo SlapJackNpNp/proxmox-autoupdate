@@ -104,57 +104,6 @@ Or without updating scripts from GitHub first:
 
 * **Scheduled Host Reboot (`REBOOT_HOST_AFTER_UPDATE`):** Optionally triggers a clean `shutdown -r +1` after updates and notifications finish so kernel and host updates take effect.
 
-## Execution Workflow (Visual Overview)
-
-The following flowchart illustrates the complete execution pipeline of `run-all-updates.sh`:
-
-```
-flowchart TD
-    Start([Cronjob / Manual Start<br/>run-all-updates.sh]) --> Lock{Acquire flock<br/>/var/run/proxmox-autoupdate.lock}
-    Lock -- Locked --> ExitBusy([Abort: Already Running])
-    Lock -- Acquired --> LoadCfg[Load /opt/proxmox-autoupdate/config.env<br/>UPDATE_DAYS & UPDATE_TIMES]
-
-    LoadCfg --> SelfUpd{SELF_UPDATE == true?}
-    SelfUpd -- Yes --> FetchGH[Download scripts from GitHub &<br/>verify syntax via bash -n]
-    FetchGH -- Changes detected --> ExecNew([Replace scripts, keep config.env<br/>& restart run-all-updates.sh])
-    FetchGH -- Up to date / Offline --> LogPolicy
-    SelfUpd -- No --> LogPolicy
-
-    LogPolicy[Apply Log Retention Policy<br/>LOG_RETENTION_DAYS = 0 or X days] --> DiskCheck{Free space on / >=<br/>MIN_FREE_DISK_MB?}
-    DiskCheck -- Insufficient --> FlagErr1[Log ERROR & Flag Error]
-    FlagErr1 --> ErrorCheck
-
-    DiskCheck -- Passed --> HostUpd[1. Proxmox Host Update<br/>update-host.sh<br/>apt dist-upgrade + cleanup]
-    HostUpd --> LxcOS[2. LXC OS Updates<br/>update-lxcs.sh]
-
-    subgraph LXC_VM_Cycle [Per Running LXC & Selected VM]
-        BkpCheck{CREATE_VZDUMP == true<br/>& Storage set?}
-        BkpCheck -- Yes --> RunVzdump[Run vzdump backup<br/>without success emails]
-        BkpCheck -- No --> SnapCheck{CREATE_SNAPSHOTS == true?}
-        SnapCheck -- Yes --> CreateSnap[Create timestamped snapshot<br/>pre-autoupdate-YYYYMMDD-HHMMSS]
-        SnapCheck -- No --> RunPkg
-        RunVzdump --> RunPkg[Run non-interactive OS/App updates<br/>& post-update cache/journal cleanup]
-        CreateSnap --> RunPkg
-        RunPkg --> UpdateOK{Update Succeeded?}
-        UpdateOK -- Failed --> KeepRollback[Keep snapshot for rollback<br/>& log WARNING]
-        UpdateOK -- Success --> ExtBackup{External Backup Storage<br/>PBS / NFS / CIFS active?}
-        ExtBackup -- Yes --> RotateSnap[Retain last MAX_SNAPSHOTS<br/>& delete older ones]
-        ExtBackup -- No --> DelLocalSnap[Delete local snapshot immediately<br/>to save local disk space]
-    end
-
-    LxcOS --> LxcApps[3. LXC App Updates<br/>update-apps.sh]
-    LxcApps --> VmUpd[4. QEMU VM Updates<br/>update-vms.sh via QGA<br/>Appliance check, boot buffer & start/stop]
-    VmUpd --> ErrorCheck{Any Errors or<br/>Warnings Detected?}
-
-    ErrorCheck -- Match NOTIFY_MODE & NOTIFY_ON_ERROR=true --> SendMail[Send Single Summary Email via msmtp<br/>with SERVER_NAME & log details]
-    ErrorCheck -- No Match --> RebootCheck
-    SendMail --> RebootCheck
-
-    RebootCheck{REBOOT_HOST_AFTER_UPDATE<br/>== true?}
-    RebootCheck -- Yes --> RebootHost([Schedule Proxmox Host Reboot<br/>shutdown -r +1])
-    RebootCheck -- No --> Done([Update Run Completed])
-
-```
 
 ## Configuration & Usage (`/opt/proxmox-autoupdate/config.env`)
 
@@ -440,3 +389,55 @@ curl -fsSL -H "Accept: application/vnd.github.raw+json" "https://raw.githubuserc
 ```
 
 If `/opt/proxmox-autoupdate/config.env` is already complete and valid, you will be shown a summary of your current configuration and asked whether to keep it (`[Y/n]`). If new configuration keys exist, `install.sh` can ask only for those new options while keeping your existing settings.
+
+## Execution Workflow (Visual Overview)
+
+The following flowchart illustrates the complete execution pipeline of `run-all-updates.sh`:
+
+```
+flowchart TD
+    Start(["Cronjob / Manual Start<br/>run-all-updates.sh"]) --> Lock{"Acquire flock<br/>/var/run/proxmox-autoupdate.lock"}
+    Lock -- "Locked" --> ExitBusy(["Abort: Already Running"])
+    Lock -- "Acquired" --> LoadCfg["Load /opt/proxmox-autoupdate/config.env<br/>UPDATE_DAYS & UPDATE_TIMES"]
+
+    LoadCfg --> SelfUpd{"SELF_UPDATE == true?"}
+    SelfUpd -- "Yes" --> FetchGH["Download scripts from GitHub &<br/>verify syntax via bash -n"]
+    FetchGH -- "Changes detected" --> ExecNew(["Replace scripts, keep config.env<br/>& restart run-all-updates.sh"])
+    FetchGH -- "Up to date / Offline" --> LogPolicy
+    SelfUpd -- "No" --> LogPolicy
+
+    LogPolicy["Apply Log Retention Policy<br/>LOG_RETENTION_DAYS = 0 or X days"] --> DiskCheck{"Free space on / >=<br/>MIN_FREE_DISK_MB?"}
+    DiskCheck -- "Insufficient" --> FlagErr1["Log ERROR & Flag Error"]
+    FlagErr1 --> ErrorCheck
+
+    DiskCheck -- "Passed" --> HostUpd["1. Proxmox Host Update<br/>update-host.sh<br/>apt dist-upgrade + cleanup"]
+    HostUpd --> LxcOS["2. LXC OS Updates<br/>update-lxcs.sh"]
+
+    subgraph LXC_VM_Cycle ["Per Running LXC & Selected VM"]
+        BkpCheck{"CREATE_VZDUMP == true<br/>& Storage set?"}
+        BkpCheck -- "Yes" --> RunVzdump["Run vzdump backup<br/>without success emails"]
+        BkpCheck -- "No" --> SnapCheck{"CREATE_SNAPSHOTS == true?"}
+        SnapCheck -- "Yes" --> CreateSnap["Create timestamped snapshot<br/>pre-autoupdate-YYYYMMDD-HHMMSS"]
+        SnapCheck -- "No" --> RunPkg
+        RunVzdump --> RunPkg["Run non-interactive OS/App updates<br/>& post-update cache/journal cleanup"]
+        CreateSnap --> RunPkg
+        RunPkg --> UpdateOK{"Update Succeeded?"}
+        UpdateOK -- "Failed" --> KeepRollback["Keep snapshot for rollback<br/>& log WARNING"]
+        UpdateOK -- "Success" --> ExtBackup{"External Backup Storage<br/>PBS / NFS / CIFS active?"}
+        ExtBackup -- "Yes" --> RotateSnap["Retain last MAX_SNAPSHOTS<br/>& delete older ones"]
+        ExtBackup -- "No" --> DelLocalSnap["Delete local snapshot immediately<br/>to save local disk space"]
+    end
+
+    LxcOS --> LxcApps["3. LXC App Updates<br/>update-apps.sh"]
+    LxcApps --> VmUpd["4. QEMU VM Updates<br/>update-vms.sh via QGA<br/>Appliance check, boot buffer & start/stop"]
+    VmUpd --> ErrorCheck{"Any Errors or<br/>Warnings Detected?"}
+
+    ErrorCheck -- "Match NOTIFY_MODE & NOTIFY_ON_ERROR=true" --> SendMail["Send Single Summary Email via msmtp<br/>with SERVER_NAME & log details"]
+    ErrorCheck -- "No Match" --> RebootCheck
+    SendMail --> RebootCheck
+
+    RebootCheck{"REBOOT_HOST_AFTER_UPDATE<br/>== true?"}
+    RebootCheck -- "Yes" --> RebootHost(["Schedule Proxmox Host Reboot<br/>shutdown -r +1"])
+    RebootCheck -- "No" --> Done(["Update Run Completed"])
+
+```

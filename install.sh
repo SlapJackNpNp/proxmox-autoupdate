@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_1"
+SCRIPT_VERSION="261206_2"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -165,6 +165,180 @@ detect_lxc_apps() {
     ' 2>/dev/null || true
 }
 
+# Helper: Extract out-data from qm guest exec JSON output
+qga_out_data() {
+    python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    sys.stdout.write(data.get("out-data", ""))
+except Exception:
+    pass
+' 2>/dev/null || true
+}
+
+# Helper: Configure Arch/CachyOS AUR user (paru) + sudoers + deploy pve-vm-update.sh into a VM
+configure_arch_aur_for_vm() {
+    local vmid="$1"
+    local existing_map="${2:-}"
+    local vm_name
+    vm_name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
+    vm_name="${vm_name:-vm-${vmid}}"
+
+    if ! qm agent "$vmid" ping >/dev/null 2>&1; then
+        msg_warn "VM ${vmid} (${vm_name}) is not reachable via QGA – skipping AUR user detection."
+        return 0
+    fi
+
+    # Check if VM is Arch / CachyOS and has paru installed
+    local arch_check
+    arch_check=$(qm guest exec "$vmid" -- /bin/bash -c '
+        if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then
+            if command -v paru >/dev/null 2>&1; then
+                echo "ARCH_PARU"
+            else
+                echo "ARCH_NOPARU"
+            fi
+        else
+            echo "OTHER_OS"
+        fi
+    ' 2>/dev/null | qga_out_data | tr -d '[:space:]')
+
+    if [[ "${arch_check}" != "ARCH_PARU" ]]; then
+        return 0
+    fi
+
+    echo ""
+    msg_info "CachyOS / Arch Linux with 'paru' detected in VM ${vmid} (${vm_name})"
+
+    # Check if an AUR user was already saved for this VMID
+    local prev_user=""
+    for entry in ${existing_map}; do
+        if [[ "${entry%%:*}" == "${vmid}" ]]; then
+            prev_user="${entry#*:}"
+            break
+        fi
+    done
+
+    # Scan non-root users (UID >= 1000, != nobody) inside the VM
+    local raw_users
+    raw_users=$(qm guest exec "$vmid" -- /bin/bash -c '
+        awk -F: '\''$3 >= 1000 && $1 != "nobody" {print $1}'\'' /etc/passwd
+    ' 2>/dev/null | qga_out_data)
+
+    local users_arr=()
+    while IFS= read -r u; do
+        u=$(echo "$u" | tr -d '[:space:]')
+        [[ -n "$u" ]] && users_arr+=("$u")
+    done <<< "${raw_users}"
+
+    if [[ ${#users_arr[@]} -eq 0 ]]; then
+        msg_warn "No non-root users (UID >= 1000) found in VM ${vmid} – AUR updates via paru cannot be enabled."
+        return 0
+    fi
+
+    echo -e " ${INFO} Available users in VM ${vmid} (${BOLD}${vm_name}${CL}) for ${BOLD}paru${CL} AUR updates:"
+    local idx=1
+    local default_idx="1"
+    for u in "${users_arr[@]}"; do
+        if [[ -n "${prev_user}" && "${u}" == "${prev_user}" ]]; then
+            default_idx="${idx}"
+            echo "   ${idx}) ${u} (current)"
+        else
+            echo "   ${idx}) ${u}"
+        fi
+        ((idx++))
+    done
+    echo "   0) Disable paru AUR updates for VM ${vmid}"
+
+    local choice
+    read -rp "   Select user for paru updates in VM ${vmid} [0-$((idx - 1)), default: ${default_idx}]: " choice
+    choice="${choice:-${default_idx}}"
+
+    local selected_user=""
+    if [[ "${choice}" == "0" ]]; then
+        msg_info "paru AUR updates disabled for VM ${vmid}"
+        return 0
+    elif [[ "${choice}" =~ ^[0-9]+$ ]] && [[ "${choice}" -ge 1 ]] && [[ "${choice}" -le "${#users_arr[@]}" ]]; then
+        selected_user="${users_arr[$((choice - 1))]}"
+    else
+        msg_warn "Invalid choice – skipping paru setup for VM ${vmid}."
+        return 0
+    fi
+
+    # Ask for password once to verify and configure passwordless sudo for pacman/paru
+    while true; do
+        local user_pass=""
+        read -rsp "   Enter password for '${selected_user}' in VM ${vmid} (only used once to configure sudoers, NOT stored): " user_pass
+        echo ""
+
+        local pass_b64
+        pass_b64=$(printf '%s\n' "${user_pass}" | base64 -w 0)
+        unset user_pass
+
+        local sudo_res
+        sudo_res=$(qm guest exec "$vmid" -- /bin/bash -c "
+            if printf '%s' '${pass_b64}' | base64 -d | runuser -u '${selected_user}' -- sudo -S -v >/dev/null 2>&1; then
+                mkdir -p /etc/sudoers.d
+                printf '%s ALL=(root) NOPASSWD: /usr/bin/pacman, /usr/bin/paru\n' '${selected_user}' > /etc/sudoers.d/pve-autoupdate
+                chmod 0440 /etc/sudoers.d/pve-autoupdate
+                if visudo -cf /etc/sudoers.d/pve-autoupdate >/dev/null 2>&1; then
+                    echo 'SUDO_OK'
+                else
+                    rm -f /etc/sudoers.d/pve-autoupdate
+                    echo 'VISUDO_FAIL'
+                fi
+            else
+                echo 'PASS_FAIL'
+            fi
+        " 2>/dev/null | qga_out_data | tr -d '[:space:]')
+        unset pass_b64
+
+        if [[ "${sudo_res}" == "SUDO_OK" ]]; then
+            msg_ok "Password verified & passwordless sudo for pacman/paru configured for '${selected_user}' in VM ${vmid}"
+            echo "${vmid}:${selected_user}"
+            return 0
+        else
+            msg_err "Password verification failed for '${selected_user}' in VM ${vmid} (${sudo_res:-unknown})."
+            local retry_pw
+            read -rp "   Try password again? [Y/N, default: Y]: " retry_pw
+            if [[ ! "${retry_pw:-Y}" =~ ^[JjYy]$ ]]; then
+                msg_warn "Skipping paru AUR setup for VM ${vmid}."
+                return 0
+            fi
+        fi
+    done
+}
+
+# Deploy /usr/local/bin/pve-vm-update.sh into a VM from the downloaded scripts directory
+deploy_guest_script_to_vm() {
+    local vmid="$1"
+    local guest_src="${INSTALL_DIR}/pve-vm-update.sh"
+
+    if [[ ! -f "${guest_src}" ]]; then
+        msg_err "Local source ${guest_src} not found – cannot deploy guest script."
+        return 1
+    fi
+
+    local script_b64
+    script_b64=$(base64 -w 0 "${guest_src}")
+
+    if qm guest exec "$vmid" -- /bin/bash -c "
+        mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
+        printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
+        systemctl daemon-reload
+        systemctl enable qemu-guest-agent >/dev/null 2>&1 || true
+        echo '${script_b64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
+        chmod 0755 /usr/local/bin/pve-vm-update.sh
+    " >/dev/null 2>&1; then
+        msg_ok "Updated /usr/local/bin/pve-vm-update.sh in VM ${vmid}"
+        return 0
+    else
+        msg_err "Failed to deploy /usr/local/bin/pve-vm-update.sh into VM ${vmid}"
+        return 1
+    fi
+}
+
 audit_existing_cronjobs() {
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
@@ -275,6 +449,7 @@ SCRIPTS=(
     "update-lxcs.sh"
     "update-apps.sh"
     "update-vms.sh"
+    "pve-vm-update.sh"
     "run-all-updates.sh"
 )
 
@@ -321,6 +496,7 @@ NEW_NON_EMPTY=(
 NEW_DEFINED=(
     "BACKUP_STORAGE_ID"
     "BACKUP_PRUNE_RULE"
+    "ARCH_AUR_USERS"
 )
 
 missing_core=()
@@ -383,6 +559,7 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
     printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
     printf " • %-24s : %s\n" "Excluded VMIDs" "${EXCLUDED_VMIDS:-none}"
+    printf " • %-24s : %s\n" "Arch/CachyOS AUR Users" "${ARCH_AUR_USERS:-none (new)}"
     printf " • %-24s : %s\n" "Auto-Start Stopped VMs" "${AUTO_START_STOPPED_VMS:-false (new)}"
     printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP:-false (new)}" "${BACKUP_STORAGE_ID:-none}"
     printf " • %-24s : %s (max %s)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
@@ -476,12 +653,25 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
                 fi
             fi
 
+            if [[ ! -v ARCH_AUR_USERS ]]; then
+                ARCH_AUR_USERS=""
+                for vmid in ${INCLUDED_VMIDS:-}; do
+                    aur_entry=$(configure_arch_aur_for_vm "${vmid}" "${ARCH_AUR_USERS}")
+                    if [[ -n "${aur_entry}" ]]; then
+                        ARCH_AUR_USERS="${ARCH_AUR_USERS} ${aur_entry}"
+                    fi
+                    deploy_guest_script_to_vm "${vmid}" || true
+                done
+                ARCH_AUR_USERS=$(echo "${ARCH_AUR_USERS}" | xargs)
+            fi
+
             for kv in \
                 "NOTIFY_MODE=\"${NOTIFY_MODE}\"" \
                 "CREATE_VZDUMP=\"${CREATE_VZDUMP}\"" \
                 "BACKUP_STORAGE_ID=\"${BACKUP_STORAGE_ID:-}\"" \
                 "BACKUP_PRUNE_RULE=\"${BACKUP_PRUNE_RULE:-}\"" \
-                "AUTO_START_STOPPED_VMS=\"${AUTO_START_STOPPED_VMS}\""
+                "AUTO_START_STOPPED_VMS=\"${AUTO_START_STOPPED_VMS}\"" \
+                "ARCH_AUR_USERS=\"${ARCH_AUR_USERS:-}\""
             do
                 key="${kv%%=*}"
                 if ! grep -qE "^${key}=" "${CONFIG_FILE}"; then
@@ -496,6 +686,12 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
         read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
         if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
             USE_EXISTING_CONFIG="true"
+            # Even when keeping config, update pve-vm-update.sh inside active VMs if reachable
+            for vmid in ${INCLUDED_VMIDS:-}; do
+                if qm agent "$vmid" ping >/dev/null 2>&1; then
+                    deploy_guest_script_to_vm "${vmid}" || true
+                fi
+            done
             msg_ok "Existing configuration confirmed and retained!"
         else
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
@@ -521,7 +717,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     SERVER_NAME="${INPUT_SERVER_NAME:-${DEFAULT_SERVER_NAME}}"
     msg_ok "Server name set to: ${SERVER_NAME}"
 
-   # -----------------------------------------------------------------------
+    # -----------------------------------------------------------------------
     # 3b. LXC Discovery & Selection
     # -----------------------------------------------------------------------
     echo ""
@@ -823,85 +1019,15 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     UPDATE_VMS="${UPDATE_VMS:-true}"
 
     # -----------------------------------------------------------------------
-    # 3e. Configure & verify selected VMs
+    # 3e. Configure & verify selected VMs (incl. CachyOS / Arch AUR user)
     # -----------------------------------------------------------------------
+    PREV_ARCH_AUR_USERS="${ARCH_AUR_USERS:-}"
+    ARCH_AUR_USERS=""
     if [[ -n "${INCLUDED_VMIDS}" ]]; then
         echo ""
         echo -e "${BL}---------------------------------------------------------------------${CL}"
         echo -e "${BOLD}   🔧 Configuration & Verification of Selected VMs${CL}"
         echo -e "${BL}---------------------------------------------------------------------${CL}"
-
-        GUEST_SCRIPT_B64=$(printf '%s\n' \
-            '#!/usr/bin/env bash' \
-            'CLEANUP="${1:-true}"' \
-            'exec </dev/null >/dev/null 2>&1' \
-            'rm -f /tmp/pve-vm-update.rc /tmp/pve-vm-update.log' \
-            'systemctl reset-failed pve-autoupdate.service 2>/dev/null' \
-            'systemd-run --no-block --unit=pve-autoupdate /bin/bash -c "
-                cleanup_common() {
-                    if command -v journalctl >/dev/null 2>&1; then
-                        journalctl --vacuum-time=7d >>/tmp/pve-vm-update.log 2>&1 || true
-                    fi
-                    if command -v docker >/dev/null 2>&1; then
-                        docker image prune -af >>/tmp/pve-vm-update.log 2>&1 || true
-                        docker builder prune -af >>/tmp/pve-vm-update.log 2>&1 || true
-                    fi
-                }
-                detect_aur_user() {
-                    awk -F: '\''\$3 >= 1000 && \$1 != \"nobody\" {print \$1; exit}'\'' /etc/passwd 2>/dev/null || true
-                }
-                if grep -qiE \"cachyos|arch\" /etc/os-release 2>/dev/null; then
-                    echo \"Detected: CachyOS / Arch Linux\" >/tmp/pve-vm-update.log 2>&1
-                    pacman -Syu --noconfirm >>/tmp/pve-vm-update.log 2>&1
-                    rc=\$?
-                    AUR_USER=\$(detect_aur_user)
-                    if command -v paru >/dev/null 2>&1 && [ -n \"\$AUR_USER\" ]; then
-                        AUR_HOME=\$(getent passwd \"\$AUR_USER\" 2>/dev/null | cut -d: -f6)
-                        echo \"Running AUR updates via paru (\$AUR_USER)...\" >>/tmp/pve-vm-update.log 2>&1
-                        runuser -u \"\$AUR_USER\" -- env HOME=\"\$AUR_HOME\" paru -Sua --noconfirm >>/tmp/pve-vm-update.log 2>&1 || true
-                    fi
-                    if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
-                        if command -v paccache >/dev/null 2>&1; then
-                            paccache -rk1 >>/tmp/pve-vm-update.log 2>&1 || true
-                        else
-                            yes | pacman -Sc >>/tmp/pve-vm-update.log 2>&1 || true
-                        fi
-                        if command -v paru >/dev/null 2>&1 && [ -n \"\$AUR_USER\" ]; then
-                            AUR_HOME=\$(getent passwd \"\$AUR_USER\" 2>/dev/null | cut -d: -f6)
-                            runuser -u \"\$AUR_USER\" -- env HOME=\"\$AUR_HOME\" paru -Scc --noconfirm >>/tmp/pve-vm-update.log 2>&1 || true
-                        fi
-                        cleanup_common
-                    fi
-                    echo \$rc > /tmp/pve-vm-update.rc
-                elif grep -qiE \"debian|ubuntu\" /etc/os-release 2>/dev/null; then
-                    echo \"Detected: Debian / Ubuntu\" >/tmp/pve-vm-update.log 2>&1
-                    export DEBIAN_FRONTEND=noninteractive
-                    apt-get update -qq >>/tmp/pve-vm-update.log 2>&1 && \
-                    apt-get -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" dist-upgrade -y -qq >>/tmp/pve-vm-update.log 2>&1
-                    rc=\$?
-                    if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
-                        apt-get autoremove --purge -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
-                        apt-get autoclean -y -qq >>/tmp/pve-vm-update.log 2>&1 || true
-                        apt-get clean >>/tmp/pve-vm-update.log 2>&1 || true
-                        cleanup_common
-                    fi
-                    echo \$rc > /tmp/pve-vm-update.rc
-                elif grep -qiE \"fedora|rhel|rocky|almalinux\" /etc/os-release 2>/dev/null; then
-                    echo \"Detected: Fedora / RHEL\" >/tmp/pve-vm-update.log 2>&1
-                    dnf upgrade -y -q >>/tmp/pve-vm-update.log 2>&1
-                    rc=\$?
-                    if [ \$rc -eq 0 ] && [ \"${CLEANUP}\" = \"true\" ]; then
-                        dnf autoremove -y -q >>/tmp/pve-vm-update.log 2>&1 || true
-                        dnf clean all -q >>/tmp/pve-vm-update.log 2>&1 || true
-                        cleanup_common
-                    fi
-                    echo \$rc > /tmp/pve-vm-update.rc
-                else
-                    echo \"Unsupported OS in VM – skipping.\" >/tmp/pve-vm-update.log 2>&1
-                    echo 0 > /tmp/pve-vm-update.rc
-                fi
-            "' \
-            'exit 0' | base64 -w 0)
 
         for vmid in ${INCLUDED_VMIDS}; do
             echo ""
@@ -948,20 +1074,14 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             fi
             msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
 
-            msg_info "Installing local update script & systemd autostart in VM ${vmid}"
-            if qm guest exec "$vmid" -- /bin/bash -c "
-                mkdir -p /etc/systemd/system/qemu-guest-agent.service.d
-                printf '[Service]\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/qemu-guest-agent.service.d/override.conf
-                systemctl daemon-reload
-                systemctl enable qemu-guest-agent >/dev/null 2>&1
-                echo '${GUEST_SCRIPT_B64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
-                chmod +x /usr/local/bin/pve-vm-update.sh
-            " >/dev/null 2>&1; then
-                msg_ok "Local update script (/usr/local/bin/pve-vm-update.sh) configured in VM ${vmid}"
-            else
-                msg_err "Failed to write files into VM ${vmid}"
-                continue
+            # Check for CachyOS / Arch Linux + paru and configure AUR user & sudoers
+            aur_entry=$(configure_arch_aur_for_vm "${vmid}" "${PREV_ARCH_AUR_USERS}")
+            if [[ -n "${aur_entry}" ]]; then
+                ARCH_AUR_USERS="${ARCH_AUR_USERS} ${aur_entry}"
             fi
+
+            msg_info "Installing local update script & systemd autostart in VM ${vmid}"
+            deploy_guest_script_to_vm "${vmid}" || continue
 
             read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/N, default: Y]: " DO_VM_TEST
             if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
@@ -986,6 +1106,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             fi
         done
     fi
+    ARCH_AUR_USERS=$(echo "${ARCH_AUR_USERS}" | xargs)
 
     # -----------------------------------------------------------------------
     # 3f. Email Notification Setup & Verification (SMTP / msmtp)
@@ -1213,6 +1334,9 @@ EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
 # Actively managed VM IDs (informational reference)
 INCLUDED_VMIDS="${INCLUDED_VMIDS}"
 
+# Space-separated VMID:USERNAME pairs for CachyOS/Arch AUR updates via paru (e.g., "106:cachyos")
+ARCH_AUR_USERS="${ARCH_AUR_USERS}"
+
 # Enable Proxmox VE host updates (true/false)
 UPDATE_HOST="${UPDATE_HOST}"
 
@@ -1262,6 +1386,7 @@ echo -e " • Install Path          : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration         : ${BOLD}${CONFIG_FILE}${CL}"
 echo -e " • Self-Update           : ${BOLD}${SELF_UPDATE}${CL}"
 echo -e " • Auto-Start Stopped VMs: ${BOLD}${AUTO_START_STOPPED_VMS}${CL}"
+echo -e " • Arch/CachyOS AUR Users: ${BOLD}${ARCH_AUR_USERS:-none}${CL}"
 echo -e " • Pre-vzdump Backup     : ${BOLD}${CREATE_VZDUMP} (${BACKUP_STORAGE_ID:-none})${CL}"
 echo -e " • Pre-Snapshots         : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOTS})${CL}"
 echo -e " • Disk Cleanup          : ${BOLD}${CLEANUP_CACHES}${CL}"

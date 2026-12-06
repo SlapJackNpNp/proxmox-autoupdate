@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_7"
+SCRIPT_VERSION="261206_8"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -48,7 +48,7 @@ is_valid_aur_map() {
     [[ -z "${map_val}" ]] && return 0
     local item
     for item in ${map_val}; do
-        if ! [[ "${item}" =~ ^[0-9]+:[A-Za-z0-9._-]+(:(paru|yay))?$ ]]; then
+        if ! [[ "${item}" =~ ^[0-9]+:[A-Za-z0-9._-]+(:[a-z0-9._-]+)?$ ]]; then
             return 1
         fi
     done
@@ -631,7 +631,6 @@ audit_existing_cronjobs() {
                 continue
                 ;;
             vzdump)
-                # Proxmox VE standard backup cron file; only warn if non-standard lines exist
                 local custom_vzdump_lines
                 custom_vzdump_lines=$(grep -vE '^[[:space:]]*(#|$|PATH=|MAILTO=|SHELL=|.*[[:space:]]root[[:space:]]+vzdump([[:space:]]|$))' "$f" || true)
                 if [[ -z "${custom_vzdump_lines}" ]]; then
@@ -784,6 +783,8 @@ if [[ -f "${CONFIG_FILE}" ]]; then
         # shellcheck disable=SC1090
         source "${CONFIG_FILE}" 2>/dev/null || true
         set +a
+
+        ARCH_AUR_USERS=$(printf '%s' "${ARCH_AUR_USERS:-}" | tr -d '\r' | xargs)
 
         if [[ -v ARCH_AUR_USERS ]] && ! is_valid_aur_map "${ARCH_AUR_USERS}"; then
             msg_warn "Existing ARCH_AUR_USERS contains invalid/corrupted text – resetting for re-detection."
@@ -968,7 +969,16 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             USE_EXISTING_CONFIG="true"
             UPDATED_AUR_MAP=""
             for vmid in ${INCLUDED_VMIDS:-}; do
-                aur_entry=$(process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS:-}" "true" "false")
+                existing_aur=""
+                for entry in ${ARCH_AUR_USERS:-}; do
+                    [[ "${entry%%:*}" == "${vmid}" ]] && existing_aur="${entry}" && break
+                done
+                if [[ -n "${existing_aur}" ]]; then
+                    process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS:-}" "false" "false" >/dev/null
+                    aur_entry="${existing_aur}"
+                else
+                    aur_entry=$(process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS:-}" "true" "false")
+                fi
                 if [[ -n "${aur_entry}" ]]; then
                     UPDATED_AUR_MAP="${UPDATED_AUR_MAP} ${aur_entry}"
                 fi

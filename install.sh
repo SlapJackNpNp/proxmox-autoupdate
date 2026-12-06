@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_5"
+SCRIPT_VERSION="261206_6"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -112,14 +112,18 @@ restore_lxc_state() {
 
 ensure_vm_running() {
     local vmid="$1"
+    local grace_sec="${2:-10}"
     local cur_status
     cur_status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
     if [[ "${cur_status}" == "running" ]]; then
         echo "0"
         return 0
     fi
-    msg_info "Starting VM ${vmid} temporarily for configuration" >&2
+    msg_info "Starting VM ${vmid} (boot grace buffer: ${grace_sec}s)" >&2
     if qm start "$vmid" >/dev/null 2>&1; then
+        if [[ "${grace_sec}" =~ ^[0-9]+$ ]] && [[ "${grace_sec}" -gt 0 ]]; then
+            sleep "${grace_sec}"
+        fi
         echo "1"
         return 0
     fi
@@ -137,6 +141,74 @@ restore_vm_state() {
             qm stop "$vmid" >/dev/null 2>&1 || true
         fi
     fi
+}
+
+wait_for_qga_with_buffer() {
+    local vmid="$1"
+    local boot_timeout="${2:-120}"
+    local elapsed=0
+    while [[ ${elapsed} -lt ${boot_timeout} ]]; do
+        if qm agent "$vmid" ping >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 3
+        elapsed=$((elapsed + 3))
+    done
+    return 1
+}
+
+prepare_vms_before_immediate_run() {
+    local boot_timeout="${VM_BOOT_TIMEOUT:-120}"
+    local grace_sec="${VM_BOOT_GRACE_SEC:-10}"
+    local auto_start="${AUTO_START_STOPPED_VMS:-false}"
+
+    [[ "${UPDATE_VMS:-true}" == "true" ]] || return 0
+    command -v qm >/dev/null 2>&1 || return 0
+
+    msg_info "Preparing VMs before immediate update run (boot buffer: ${grace_sec}s grace + up to ${boot_timeout}s QGA wait)"
+
+    while read -r vmid status; do
+        [[ -z "${vmid}" ]] && continue
+        local vname
+        vname=$(qm config "${vmid}" 2>/dev/null | awk -F': ' '/^name:/ {print $2; exit}')
+        vname="${vname:-vm-${vmid}}"
+
+        local skip=0
+        for ex in ${EXCLUDED_VMIDS:-}; do
+            [[ "${vmid}" == "${ex}" ]] && skip=1 && break
+        done
+        if [[ -n "${INCLUDED_VMIDS:-}" ]]; then
+            local in_incl=0
+            for inc in ${INCLUDED_VMIDS}; do
+                [[ "${vmid}" == "${inc}" ]] && in_incl=1 && break
+            done
+            [[ ${in_incl} -eq 0 ]] && skip=1
+        fi
+        [[ ${skip} -eq 1 ]] && continue
+        is_appliance_vm "${vmid}" "${vname}" && continue
+
+        if [[ "${status}" != "running" ]]; then
+            if [[ "${auto_start}" == "true" ]]; then
+                msg_info "Starting stopped VM ${vmid} (${vname}) for immediate update run"
+                if qm start "${vmid}" >/dev/null 2>&1; then
+                    if [[ "${grace_sec}" =~ ^[0-9]+$ ]] && [[ "${grace_sec}" -gt 0 ]]; then
+                        sleep "${grace_sec}"
+                    fi
+                else
+                    msg_warn "Could not start VM ${vmid} (${vname})"
+                    continue
+                fi
+            else
+                continue
+            fi
+        fi
+
+        if wait_for_qga_with_buffer "${vmid}" "${boot_timeout}"; then
+            msg_ok "VM ${vmid} (${vname}) booted & QGA reachable"
+        else
+            msg_warn "VM ${vmid} (${vname}) QGA not reachable within ${boot_timeout}s yet"
+        fi
+    done < <(qm list 2>/dev/null | awk 'NR>1 {print $1, $3}')
 }
 
 detect_lxc_apps() {
@@ -443,6 +515,8 @@ process_vm_for_setup() {
     local existing_map="${2:-}"
     local do_aur_setup="${3:-true}"
     local do_reboot_test="${4:-false}"
+    local boot_timeout="${VM_BOOT_TIMEOUT:-120}"
+    local grace_sec="${VM_BOOT_GRACE_SEC:-10}"
 
     local vm_name
     vm_name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
@@ -457,7 +531,7 @@ process_vm_for_setup() {
     msg_info "Checking configuration for VM ${vmid} (${vm_name})" >&2
 
     local started_by_us="0"
-    started_by_us=$(ensure_vm_running "$vmid")
+    started_by_us=$(ensure_vm_running "$vmid" "$grace_sec")
 
     local agent_cfg
     agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
@@ -478,24 +552,17 @@ process_vm_for_setup() {
         msg_info "Restarting VM ${vmid} to apply hardware change (QGA)" >&2
         qm stop "$vmid" >/dev/null
         qm start "$vmid" >/dev/null
+        [[ "${grace_sec}" =~ ^[0-9]+$ ]] && [[ "${grace_sec}" -gt 0 ]] && sleep "${grace_sec}"
     fi
 
-    msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 20s)" >&2
-    local qga_ready=0
-    for _ in $(seq 1 10); do
-        if qm agent "$vmid" ping >/dev/null 2>&1; then
-            qga_ready=1
-            break
-        fi
-        sleep 2
-    done
-
-    if [[ $qga_ready -eq 0 ]]; then
-        msg_err "QGA in VM ${vmid} is not responding. Ensure 'qemu-guest-agent' is installed & running inside the guest OS." >&2
+    msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (up to ${boot_timeout}s)" >&2
+    if wait_for_qga_with_buffer "$vmid" "$boot_timeout"; then
+        msg_ok "QEMU Guest Agent in VM ${vmid} is reachable" >&2
+    else
+        msg_err "QGA in VM ${vmid} is not responding within ${boot_timeout}s. Ensure 'qemu-guest-agent' is installed & running inside the guest OS." >&2
         restore_vm_state "$vmid" "$started_by_us"
         return 0
     fi
-    msg_ok "QEMU Guest Agent in VM ${vmid} is reachable" >&2
 
     local aur_entry=""
     if [[ "${do_aur_setup}" == "true" ]]; then
@@ -512,17 +579,9 @@ process_vm_for_setup() {
             msg_info "Rebooting VM ${vmid} for verification test" >&2
             qm stop "$vmid" >/dev/null
             qm start "$vmid" >/dev/null
-            local test_ok=0
-            for _ in $(seq 1 15); do
-                if qm agent "$vmid" ping >/dev/null 2>&1; then
-                    if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
-                        test_ok=1
-                        break
-                    fi
-                fi
-                sleep 2
-            done
-            if [[ $test_ok -eq 1 ]]; then
+            [[ "${grace_sec}" =~ ^[0-9]+$ ]] && [[ "${grace_sec}" -gt 0 ]] && sleep "${grace_sec}"
+            if wait_for_qga_with_buffer "$vmid" "$boot_timeout" && \
+               qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
                 msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!" >&2
             else
                 msg_err "Verification failed: VM ${vmid} did not respond in time after reboot." >&2
@@ -687,6 +746,8 @@ NEW_NON_EMPTY=(
     "NOTIFY_MODE"
     "CREATE_VZDUMP"
     "AUTO_START_STOPPED_VMS"
+    "VM_BOOT_TIMEOUT"
+    "VM_BOOT_GRACE_SEC"
 )
 NEW_DEFINED=(
     "BACKUP_STORAGE_ID"
@@ -748,6 +809,9 @@ if [[ -f "${CONFIG_FILE}" ]]; then
     fi
 fi
 
+VM_BOOT_TIMEOUT="${VM_BOOT_TIMEOUT:-120}"
+VM_BOOT_GRACE_SEC="${VM_BOOT_GRACE_SEC:-10}"
+
 USE_EXISTING_CONFIG="false"
 echo ""
 if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
@@ -760,15 +824,16 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
     printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
     printf " • %-24s : %s\n" "Excluded VMIDs" "${EXCLUDED_VMIDS:-none}"
-    printf " • %-24s : %s\n" "Arch/CachyOS AUR Users" "${ARCH_AUR_USERS:-none (new)}"
-    printf " • %-24s : %s\n" "Auto-Start Stopped VMs" "${AUTO_START_STOPPED_VMS:-false (new)}"
-    printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP:-false (new)}" "${BACKUP_STORAGE_ID:-none}"
+    printf " • %-24s : %s\n" "Arch/CachyOS AUR Users" "${ARCH_AUR_USERS:-none}"
+    printf " • %-24s : %s\n" "Auto-Start Stopped VMs" "${AUTO_START_STOPPED_VMS:-false}"
+    printf " • %-24s : %ss grace / %ss QGA wait\n" "VM Boot Buffer" "${VM_BOOT_GRACE_SEC}" "${VM_BOOT_TIMEOUT}"
+    printf " • %-24s : %s (Storage: %s)\n" "Pre-Update vzdump" "${CREATE_VZDUMP:-false}" "${BACKUP_STORAGE_ID:-none}"
     printf " • %-24s : %s (max %s)\n" "Pre-Update Snapshots" "${CREATE_SNAPSHOTS}" "${MAX_SNAPSHOTS}"
     printf " • %-24s : %s\n" "Post-Update Cleanup" "${CLEANUP_CACHES}"
     printf " • %-24s : %s days (0 = clear before run)\n" "Log Retention" "${LOG_RETENTION_DAYS}"
     printf " • %-24s : %s MB\n" "Min. Free Disk Space" "${MIN_FREE_DISK_MB}"
     printf " • %-24s : %s\n" "Reboot Host After Update" "${REBOOT_HOST_AFTER_UPDATE}"
-    printf " • %-24s : %s (%s | Mode: %s)\n" "Email Notifications" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}" "${NOTIFY_MODE:-errors (new)}"
+    printf " • %-24s : %s (%s | Mode: %s)\n" "Email Notifications" "${NOTIFY_ON_ERROR}" "${NOTIFY_EMAIL:-disabled}" "${NOTIFY_MODE:-errors}"
     echo ""
 
     if [[ "${CONFIG_DELTA_ONLY}" == "true" ]]; then
@@ -870,6 +935,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             upsert_config_kv "BACKUP_STORAGE_ID" "${BACKUP_STORAGE_ID:-}" "${CONFIG_FILE}"
             upsert_config_kv "BACKUP_PRUNE_RULE" "${BACKUP_PRUNE_RULE:-}" "${CONFIG_FILE}"
             upsert_config_kv "AUTO_START_STOPPED_VMS" "${AUTO_START_STOPPED_VMS}" "${CONFIG_FILE}"
+            upsert_config_kv "VM_BOOT_TIMEOUT" "${VM_BOOT_TIMEOUT}" "${CONFIG_FILE}"
+            upsert_config_kv "VM_BOOT_GRACE_SEC" "${VM_BOOT_GRACE_SEC}" "${CONFIG_FILE}"
             upsert_config_kv "ARCH_AUR_USERS" "${ARCH_AUR_USERS:-}" "${CONFIG_FILE}"
             msg_ok "New options saved to ${CONFIG_FILE}; existing settings preserved!"
         else
@@ -888,6 +955,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             done
             ARCH_AUR_USERS=$(echo "${UPDATED_AUR_MAP}" | xargs)
             upsert_config_kv "ARCH_AUR_USERS" "${ARCH_AUR_USERS:-}" "${CONFIG_FILE}"
+            upsert_config_kv "VM_BOOT_TIMEOUT" "${VM_BOOT_TIMEOUT}" "${CONFIG_FILE}"
+            upsert_config_kv "VM_BOOT_GRACE_SEC" "${VM_BOOT_GRACE_SEC}" "${CONFIG_FILE}"
             msg_ok "Existing configuration confirmed and retained!"
         else
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
@@ -984,7 +1053,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             else
                 started_vm="0"
                 if [[ "$status" != "running" ]]; then
-                    started_vm=$(ensure_vm_running "$vmid")
+                    started_vm=$(ensure_vm_running "$vmid" "$VM_BOOT_GRACE_SEC")
                 fi
                 agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
                 case "${agent_cfg}" in
@@ -992,15 +1061,7 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
                         qga_state="Disabled in Proxmox"
                         ;;
                     *)
-                        qga_ping_ok=0
-                        for _ in $(seq 1 8); do
-                            if qm agent "$vmid" ping >/dev/null 2>&1; then
-                                qga_ping_ok=1
-                                break
-                            fi
-                            sleep 2
-                        done
-                        if [[ $qga_ping_ok -eq 1 ]]; then
+                        if wait_for_qga_with_buffer "$vmid" "$VM_BOOT_TIMEOUT"; then
                             qga_state="Active & reachable"
                         else
                             qga_state="Unreachable / missing"
@@ -1076,6 +1137,17 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         else
             msg_info "Stopped VMs will remain stopped and be skipped"
         fi
+
+        read -rp "Initial grace pause after starting a VM before polling QGA (seconds) [${VM_BOOT_GRACE_SEC}]: " INPUT_GRACE
+        if [[ "${INPUT_GRACE:-${VM_BOOT_GRACE_SEC}}" =~ ^[0-9]+$ ]]; then
+            VM_BOOT_GRACE_SEC="${INPUT_GRACE:-${VM_BOOT_GRACE_SEC}}"
+        fi
+
+        read -rp "Max boot timeout waiting for QEMU Guest Agent (seconds) [${VM_BOOT_TIMEOUT}]: " INPUT_BOOT_TO
+        if [[ "${INPUT_BOOT_TO:-${VM_BOOT_TIMEOUT}}" =~ ^[1-9][0-9]*$ ]]; then
+            VM_BOOT_TIMEOUT="${INPUT_BOOT_TO:-${VM_BOOT_TIMEOUT}}"
+        fi
+        msg_ok "VM boot buffer set: ${VM_BOOT_GRACE_SEC}s grace, up to ${VM_BOOT_TIMEOUT}s QGA wait"
     else
         msg_ok "No VMs selected for updates (all VMs will be skipped)"
     fi
@@ -1446,6 +1518,12 @@ REBOOT_HOST_AFTER_UPDATE="${REBOOT_HOST_AFTER_UPDATE}"
 # Temporarily start stopped non-appliance VMs for updates and stop them afterwards (true/false)
 AUTO_START_STOPPED_VMS="${AUTO_START_STOPPED_VMS}"
 
+# Initial grace sleep (seconds) after starting a VM before polling QEMU Guest Agent
+VM_BOOT_GRACE_SEC="${VM_BOOT_GRACE_SEC}"
+
+# Maximum wait time (seconds) for QEMU Guest Agent to become reachable after VM start
+VM_BOOT_TIMEOUT="${VM_BOOT_TIMEOUT}"
+
 # Container IDs to exclude completely from OS and app updates (space-separated)
 EXCLUDED_CTIDS="${EXCLUDED_CTIDS}"
 
@@ -1507,6 +1585,7 @@ echo -e " • Install Path          : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration         : ${BOLD}${CONFIG_FILE}${CL}"
 echo -e " • Self-Update           : ${BOLD}${SELF_UPDATE}${CL}"
 echo -e " • Auto-Start Stopped VMs: ${BOLD}${AUTO_START_STOPPED_VMS}${CL}"
+echo -e " • VM Boot Buffer        : ${BOLD}${VM_BOOT_GRACE_SEC}s grace / ${VM_BOOT_TIMEOUT}s QGA wait${CL}"
 echo -e " • Arch AUR Users/Helper : ${BOLD}${ARCH_AUR_USERS:-none}${CL}"
 echo -e " • Pre-vzdump Backup     : ${BOLD}${CREATE_VZDUMP} (${BACKUP_STORAGE_ID:-none})${CL}"
 echo -e " • Pre-Snapshots         : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOTS})${CL}"
@@ -1524,6 +1603,7 @@ echo ""
 read -rp "Would you like to run a full update of the entire system right now? [Y/N, default: N]: " RUN_NOW
 if [[ "${RUN_NOW:-N}" =~ ^[JjYy]$ ]]; then
     echo ""
+    prepare_vms_before_immediate_run
     msg_info "Starting full system update (Proxmox Host, LXCs, Apps & selected VMs)"
     "${INSTALL_DIR}/run-all-updates.sh"
     msg_ok "Full system update completed!"

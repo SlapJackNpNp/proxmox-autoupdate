@@ -39,15 +39,23 @@ except Exception:
 ' 2>/dev/null || true
 }
 
-get_aur_user_for_vm() {
+# Supports both legacy "vmid:user" and "vmid:user:helper"
+get_aur_config_for_vm() {
     local target_vmid="$1"
     for entry in ${ARCH_AUR_USERS}; do
-        if [[ "${entry%%:*}" == "${target_vmid}" ]]; then
-            echo "${entry#*:}"
+        local e_vmid="${entry%%:*}"
+        if [[ "${e_vmid}" == "${target_vmid}" ]]; then
+            local rest="${entry#*:}"
+            local e_user="${rest%%:*}"
+            local e_helper=""
+            if [[ "${rest}" == *:* ]]; then
+                e_helper="${rest#*:}"
+            fi
+            printf '%s|%s\n' "${e_user}" "${e_helper}"
             return 0
         fi
     done
-    echo ""
+    printf '|\n'
 }
 
 is_appliance_vm() {
@@ -75,7 +83,6 @@ while read -r vmid status; do
     vname=$(qm config "${vmid}" 2>/dev/null | awk -F': ' '/^name:/ {print $2; exit}')
     vname="${vname:-vm-${vmid}}"
 
-    # Check exclusion / inclusion lists
     skip=0
     for ex in ${EXCLUDED_VMIDS}; do
         [[ "${vmid}" == "${ex}" ]] && skip=1 && break
@@ -114,7 +121,6 @@ while read -r vmid status; do
         fi
     fi
 
-    # Wait for QGA
     qga_ok=0
     for _ in $(seq 1 15); do
         if qm agent "${vmid}" ping >/dev/null 2>&1; then
@@ -130,28 +136,34 @@ while read -r vmid status; do
         continue
     fi
 
-    # Check if guest script exists and whether CachyOS/Arch + paru needs install.sh re-run
-    aur_user=$(get_aur_user_for_vm "${vmid}")
+    IFS='|' read -r aur_user aur_helper <<< "$(get_aur_config_for_vm "${vmid}")"
+
     guest_diag=$(qm guest exec "${vmid}" -- /bin/bash -c '
         has_script="no"
         script_v2="no"
-        has_paru="no"
+        detected_helper=""
         if [ -x /usr/local/bin/pve-vm-update.sh ]; then
             has_script="yes"
             if grep -q "PVE-VM-UPDATE-VERSION: 2" /usr/local/bin/pve-vm-update.sh 2>/dev/null; then
                 script_v2="yes"
             fi
         fi
-        if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null && command -v paru >/dev/null 2>&1; then
-            has_paru="yes"
+        if grep -qiE "^ID=(cachyos|arch|endeavouros|garuda|manjaro)" /etc/os-release 2>/dev/null || \
+           grep -qiE "^ID_LIKE=.*arch" /etc/os-release 2>/dev/null; then
+            if command -v paru >/dev/null 2>&1; then
+                detected_helper="paru"
+            elif command -v yay >/dev/null 2>&1; then
+                detected_helper="yay"
+            fi
         fi
-        echo "${has_script}|${script_v2}|${has_paru}"
+        echo "${has_script}|${script_v2}|${detected_helper}"
     ' 2>/dev/null | qga_out | tr -d '[:space:]')
 
-    IFS='|' read -r has_script script_v2 has_paru <<< "${guest_diag}"
+    IFS='|' read -r has_script script_v2 detected_helper <<< "${guest_diag}"
+    eff_helper="${aur_helper:-${detected_helper}}"
 
-    if [[ "${has_paru}" == "yes" ]] && { [[ "${script_v2}" != "yes" ]] || [[ -z "${aur_user}" ]]; }; then
-        log_msg "WARNING: [VM ${vmid} - ${vname}] CachyOS/Arch mit 'paru' erkannt, aber das Gast-Skript oder der AUR-Benutzer ist auf diesem Server noch nicht aktualisiert – paru-Updates konnten NICHT ausgeführt werden. Bitte install.sh auf diesem Proxmox-Host neu ausführen, um die neuen Optionen einzurichten: ${REINSTALL_CMD}"
+    if [[ -n "${detected_helper}" ]] && { [[ "${script_v2}" != "yes" ]] || [[ -z "${aur_user}" ]]; }; then
+        log_msg "WARNING: [VM ${vmid} - ${vname}] Arch-basiertes System mit '${detected_helper}' erkannt, aber das Gast-Skript oder der AUR-Benutzer ist auf diesem Server noch nicht aktualisiert – AUR-Updates konnten NICHT ausgeführt werden. Bitte install.sh auf diesem Proxmox-Host neu ausführen, um die neuen Optionen einzurichten: ${REINSTALL_CMD}"
     fi
 
     if [[ "${has_script}" != "yes" ]]; then
@@ -160,7 +172,6 @@ while read -r vmid status; do
         continue
     fi
 
-    # Optional pre-update vzdump or snapshot
     if [[ "${CREATE_VZDUMP}" == "true" && -n "${BACKUP_STORAGE_ID}" ]]; then
         log_msg "[VM ${vmid} - ${vname}] Creating pre-update vzdump backup on '${BACKUP_STORAGE_ID}'..."
         vzdump "${vmid}" --storage "${BACKUP_STORAGE_ID}" --mode snapshot --compress zstd --notification-mode legacy-sendmail --mailnotification failure >/dev/null 2>&1 || \
@@ -172,8 +183,8 @@ while read -r vmid status; do
             log_msg "WARNING: [VM ${vmid} - ${vname}] Snapshot creation failed."
     fi
 
-    log_msg "[VM ${vmid} - ${vname}] Triggering guest update (cleanup=${CLEANUP_CACHES}, aur_user=${aur_user:-none})..."
-    if qm guest exec "${vmid}" -- /usr/local/bin/pve-vm-update.sh "${CLEANUP_CACHES}" "${aur_user}" >/dev/null 2>&1; then
+    log_msg "[VM ${vmid} - ${vname}] Triggering guest update (cleanup=${CLEANUP_CACHES}, aur_user=${aur_user:-none}, helper=${eff_helper:-none})..."
+    if qm guest exec "${vmid}" -- /usr/local/bin/pve-vm-update.sh "${CLEANUP_CACHES}" "${aur_user}" "${eff_helper}" >/dev/null 2>&1; then
         sleep 8
         for _ in $(seq 1 90); do
             st=$(qm guest exec "${vmid}" -- /bin/sh -c 'systemctl is-active pve-autoupdate.service 2>/dev/null || true' 2>/dev/null | qga_out | tr -d '[:space:]')

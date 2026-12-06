@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_6"
+SCRIPT_VERSION="261206_7"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -628,6 +628,26 @@ audit_existing_cronjobs() {
         bname=$(basename "$f")
         case "$bname" in
             proxmox-autoupdate|e2scrub_all|zfsutils-linux|pve*|sysstat|mdadm|certbot|.placeholder)
+                continue
+                ;;
+            vzdump)
+                # Proxmox VE standard backup cron file; only warn if non-standard lines exist
+                local custom_vzdump_lines
+                custom_vzdump_lines=$(grep -vE '^[[:space:]]*(#|$|PATH=|MAILTO=|SHELL=|.*[[:space:]]root[[:space:]]+vzdump([[:space:]]|$))' "$f" || true)
+                if [[ -z "${custom_vzdump_lines}" ]]; then
+                    continue
+                fi
+                found_any=1
+                echo ""
+                echo -e " ${WARN} Modified Proxmox cron file found: ${BOLD}${f}${CL} (contains custom entries)"
+                printf '%s\n' "${custom_vzdump_lines}" | sed 's/^/    /'
+                read -rp "    Keep this modified cron file (${bname})? [Y/N, default: Y]: " KEEP_CROND
+                if [[ "${KEEP_CROND:-Y}" =~ ^[Nn]$ ]]; then
+                    rm -f "$f"
+                    msg_ok "Deleted ${f}"
+                else
+                    msg_info "Kept ${f}"
+                fi
                 continue
                 ;;
         esac

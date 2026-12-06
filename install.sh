@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_2"
+SCRIPT_VERSION="261206_3"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -66,14 +66,11 @@ detect_lxc_apps() {
             esac
         }
 
-        # Containers & Management
         if command -v docker >/dev/null 2>&1; then add_app "Docker"; fi
         if command -v podman >/dev/null 2>&1; then add_app "Podman"; fi
         if [ -d /opt/portainer ] || systemctl is-active portainer >/dev/null 2>&1; then add_app "Portainer"; fi
         if [ -d /opt/komodo ] || systemctl is-active komodo >/dev/null 2>&1; then add_app "Komodo"; fi
         if [ -d /opt/dockge ] || systemctl is-active dockge >/dev/null 2>&1; then add_app "Dockge"; fi
-
-        # Smart Home & IoT
         if [ -x /srv/homeassistant/bin/hass ] || systemctl is-active homeassistant >/dev/null 2>&1; then add_app "HomeAssistant"; fi
         if command -v evcc >/dev/null 2>&1 || systemctl is-active evcc >/dev/null 2>&1; then add_app "evcc"; fi
         if command -v node-red >/dev/null 2>&1 || systemctl is-active nodered >/dev/null 2>&1; then add_app "Node-RED"; fi
@@ -85,8 +82,6 @@ detect_lxc_apps() {
         if [ -d /opt/frigate ] || systemctl is-active frigate >/dev/null 2>&1; then add_app "Frigate"; fi
         if [ -d /opt/go2rtc ] || systemctl is-active go2rtc >/dev/null 2>&1; then add_app "go2rtc"; fi
         if [ -d /opt/scrypted ] || systemctl is-active scrypted >/dev/null 2>&1; then add_app "Scrypted"; fi
-
-        # Networking, DNS, VPN & Proxies
         if [ -d /opt/AdGuardHome ] || systemctl is-active AdGuardHome >/dev/null 2>&1; then add_app "AdGuardHome"; fi
         if systemctl is-active pihole-FTL >/dev/null 2>&1 || command -v pihole >/dev/null 2>&1; then add_app "Pi-hole"; fi
         if [ -d /etc/technitium ] || systemctl is-active technitium-dns >/dev/null 2>&1; then add_app "Technitium-DNS"; fi
@@ -99,8 +94,6 @@ detect_lxc_apps() {
         if command -v cloudflared >/dev/null 2>&1 || systemctl is-active cloudflared >/dev/null 2>&1; then add_app "Cloudflared"; fi
         if [ -d /usr/lib/unifi ] || systemctl is-active unifi >/dev/null 2>&1; then add_app "UniFi"; fi
         if [ -d /opt/tplink/EAPController ] || systemctl is-active tpeap >/dev/null 2>&1; then add_app "Omada"; fi
-
-        # Monitoring, Databases & Dashboards
         if command -v influxd >/dev/null 2>&1 || systemctl is-active influxdb >/dev/null 2>&1 || systemctl is-active influxd >/dev/null 2>&1; then add_app "InfluxDB"; fi
         if command -v grafana-server >/dev/null 2>&1 || systemctl is-active grafana-server >/dev/null 2>&1; then add_app "Grafana"; fi
         if command -v prometheus >/dev/null 2>&1 || systemctl is-active prometheus >/dev/null 2>&1; then add_app "Prometheus"; fi
@@ -109,8 +102,6 @@ detect_lxc_apps() {
         if [ -d /opt/homepage ] || systemctl is-active homepage >/dev/null 2>&1; then add_app "Homepage"; fi
         if [ -d /opt/homarr ] || systemctl is-active homarr >/dev/null 2>&1; then add_app "Homarr"; fi
         if [ -d /opt/heimdall ] || systemctl is-active heimdall >/dev/null 2>&1; then add_app "Heimdall"; fi
-
-        # Media, Photos & Documents
         if command -v jellyfin >/dev/null 2>&1 || systemctl is-active jellyfin >/dev/null 2>&1; then add_app "Jellyfin"; fi
         if systemctl is-active plexmediaserver >/dev/null 2>&1; then add_app "Plex"; fi
         if systemctl is-active emby-server >/dev/null 2>&1; then add_app "Emby"; fi
@@ -124,8 +115,6 @@ detect_lxc_apps() {
         if [ -d /opt/stirling-pdf ] || systemctl is-active stirlingpdf >/dev/null 2>&1; then add_app "Stirling-PDF"; fi
         if [ -d /opt/vikunja ] || systemctl is-active vikunja >/dev/null 2>&1; then add_app "Vikunja"; fi
         if command -v syncthing >/dev/null 2>&1 || systemctl is-active syncthing@root >/dev/null 2>&1; then add_app "Syncthing"; fi
-
-        # Automation, Auth & AI
         if command -v n8n >/dev/null 2>&1 || systemctl is-active n8n >/dev/null 2>&1; then add_app "n8n"; fi
         if [ -d /opt/authentik ] || systemctl is-active authentik-server >/dev/null 2>&1; then add_app "Authentik"; fi
         if [ -d /opt/keycloak ] || systemctl is-active keycloak >/dev/null 2>&1; then add_app "Keycloak"; fi
@@ -133,8 +122,6 @@ detect_lxc_apps() {
         if [ -d /opt/open-webui ] || systemctl is-active open-webui >/dev/null 2>&1; then add_app "Open-WebUI"; fi
         if [ -d /opt/gotify ] || systemctl is-active gotify >/dev/null 2>&1; then add_app "Gotify"; fi
         if command -v ntfy >/dev/null 2>&1 || systemctl is-active ntfy >/dev/null 2>&1; then add_app "ntfy"; fi
-
-        # *arr Stack & Downloaders
         if [ -d /opt/Sonarr ] || systemctl is-active sonarr >/dev/null 2>&1; then add_app "Sonarr"; fi
         if [ -d /opt/Radarr ] || systemctl is-active radarr >/dev/null 2>&1; then add_app "Radarr"; fi
         if [ -d /opt/Prowlarr ] || systemctl is-active prowlarr >/dev/null 2>&1; then add_app "Prowlarr"; fi
@@ -145,7 +132,6 @@ detect_lxc_apps() {
         if command -v qbittorrent-nox >/dev/null 2>&1 || systemctl is-active qbittorrent-nox >/dev/null 2>&1; then add_app "qBittorrent"; fi
         if [ -d /opt/sabnzbd ] || systemctl is-active sabnzbd >/dev/null 2>&1; then add_app "SABnzbd"; fi
 
-        # Generic Community-Scripts fallback: inspect custom systemd units in /etc/systemd/system
         if [ -z "$found" ] && [ -d /etc/systemd/system ]; then
             for unit in /etc/systemd/system/*.service; do
                 [ -f "$unit" ] || continue
@@ -165,7 +151,6 @@ detect_lxc_apps() {
     ' 2>/dev/null || true
 }
 
-# Helper: Extract out-data from qm guest exec JSON output
 qga_out_data() {
     python3 -c '
 import json, sys
@@ -177,7 +162,6 @@ except Exception:
 ' 2>/dev/null || true
 }
 
-# Helper: Configure Arch/CachyOS AUR user (paru) + sudoers + deploy pve-vm-update.sh into a VM
 configure_arch_aur_for_vm() {
     local vmid="$1"
     local existing_map="${2:-}"
@@ -190,37 +174,68 @@ configure_arch_aur_for_vm() {
         return 0
     fi
 
-    # Check if VM is Arch / CachyOS and has paru installed
-    local arch_check
-    arch_check=$(qm guest exec "$vmid" -- /bin/bash -c '
-        if grep -qiE "cachyos|arch" /etc/os-release 2>/dev/null; then
-            if command -v paru >/dev/null 2>&1; then
-                echo "ARCH_PARU"
-            else
-                echo "ARCH_NOPARU"
-            fi
-        else
-            echo "OTHER_OS"
+    # Detect Arch-based OS and installed AUR helper(s): paru and/or yay
+    local arch_info
+    arch_info=$(qm guest exec "$vmid" -- /bin/bash -c '
+        is_arch="no"
+        if grep -qiE "^ID=(cachyos|arch|endeavouros|garuda|manjaro)" /etc/os-release 2>/dev/null || \
+           grep -qiE "^ID_LIKE=.*arch" /etc/os-release 2>/dev/null; then
+            is_arch="yes"
         fi
+        has_paru="no"
+        has_yay="no"
+        command -v paru >/dev/null 2>&1 && has_paru="yes"
+        command -v yay >/dev/null 2>&1 && has_yay="yes"
+        echo "${is_arch}|${has_paru}|${has_yay}"
     ' 2>/dev/null | qga_out_data | tr -d '[:space:]')
 
-    if [[ "${arch_check}" != "ARCH_PARU" ]]; then
+    IFS='|' read -r is_arch has_paru has_yay <<< "${arch_info}"
+
+    if [[ "${is_arch}" != "yes" ]]; then
         return 0
     fi
 
-    echo ""
-    msg_info "CachyOS / Arch Linux with 'paru' detected in VM ${vmid} (${vm_name})"
+    if [[ "${has_paru}" != "yes" && "${has_yay}" != "yes" ]]; then
+        msg_info "Arch-based OS in VM ${vmid} (${vm_name}) detected – neither 'paru' nor 'yay' installed"
+        return 0
+    fi
 
-    # Check if an AUR user was already saved for this VMID
+    local helper_list=""
+    [[ "${has_paru}" == "yes" ]] && helper_list="paru"
+    if [[ "${has_yay}" == "yes" ]]; then
+        helper_list="${helper_list}${helper_list:+, }yay"
+    fi
+
+    echo ""
+    msg_info "Arch-based OS with [${helper_list}] detected in VM ${vmid} (${vm_name})"
+
+    local selected_helper=""
+    if [[ "${has_paru}" == "yes" && "${has_yay}" == "yes" ]]; then
+        echo "   Both 'paru' and 'yay' are installed in VM ${vmid}:"
+        echo "   1) paru (recommended)"
+        echo "   2) yay"
+        local h_choice
+        read -rp "   Choose AUR helper for VM ${vmid} [1-2, default: 1]: " h_choice
+        if [[ "${h_choice}" == "2" ]]; then
+            selected_helper="yay"
+        else
+            selected_helper="paru"
+        fi
+    elif [[ "${has_paru}" == "yes" ]]; then
+        selected_helper="paru"
+    else
+        selected_helper="yay"
+    fi
+
     local prev_user=""
     for entry in ${existing_map}; do
         if [[ "${entry%%:*}" == "${vmid}" ]]; then
-            prev_user="${entry#*:}"
+            local rest="${entry#*:}"
+            prev_user="${rest%%:*}"
             break
         fi
     done
 
-    # Scan non-root users (UID >= 1000, != nobody) inside the VM
     local raw_users
     raw_users=$(qm guest exec "$vmid" -- /bin/bash -c '
         awk -F: '\''$3 >= 1000 && $1 != "nobody" {print $1}'\'' /etc/passwd
@@ -233,11 +248,11 @@ configure_arch_aur_for_vm() {
     done <<< "${raw_users}"
 
     if [[ ${#users_arr[@]} -eq 0 ]]; then
-        msg_warn "No non-root users (UID >= 1000) found in VM ${vmid} – AUR updates via paru cannot be enabled."
+        msg_warn "No non-root users (UID >= 1000) found in VM ${vmid} – AUR updates via ${selected_helper} cannot be enabled."
         return 0
     fi
 
-    echo -e " ${INFO} Available users in VM ${vmid} (${BOLD}${vm_name}${CL}) for ${BOLD}paru${CL} AUR updates:"
+    echo -e " ${INFO} Available users in VM ${vmid} (${BOLD}${vm_name}${CL}) for ${BOLD}${selected_helper}${CL} AUR updates:"
     local idx=1
     local default_idx="1"
     for u in "${users_arr[@]}"; do
@@ -249,24 +264,23 @@ configure_arch_aur_for_vm() {
         fi
         ((idx++))
     done
-    echo "   0) Disable paru AUR updates for VM ${vmid}"
+    echo "   0) Disable ${selected_helper} AUR updates for VM ${vmid}"
 
     local choice
-    read -rp "   Select user for paru updates in VM ${vmid} [0-$((idx - 1)), default: ${default_idx}]: " choice
+    read -rp "   Select user for ${selected_helper} updates in VM ${vmid} [0-$((idx - 1)), default: ${default_idx}]: " choice
     choice="${choice:-${default_idx}}"
 
     local selected_user=""
     if [[ "${choice}" == "0" ]]; then
-        msg_info "paru AUR updates disabled for VM ${vmid}"
+        msg_info "${selected_helper} AUR updates disabled for VM ${vmid}"
         return 0
     elif [[ "${choice}" =~ ^[0-9]+$ ]] && [[ "${choice}" -ge 1 ]] && [[ "${choice}" -le "${#users_arr[@]}" ]]; then
         selected_user="${users_arr[$((choice - 1))]}"
     else
-        msg_warn "Invalid choice – skipping paru setup for VM ${vmid}."
+        msg_warn "Invalid choice – skipping ${selected_helper} setup for VM ${vmid}."
         return 0
     fi
 
-    # Ask for password once to verify and configure passwordless sudo for pacman/paru
     while true; do
         local user_pass=""
         read -rsp "   Enter password for '${selected_user}' in VM ${vmid} (only used once to configure sudoers, NOT stored): " user_pass
@@ -280,7 +294,10 @@ configure_arch_aur_for_vm() {
         sudo_res=$(qm guest exec "$vmid" -- /bin/bash -c "
             if printf '%s' '${pass_b64}' | base64 -d | runuser -u '${selected_user}' -- sudo -S -v >/dev/null 2>&1; then
                 mkdir -p /etc/sudoers.d
-                printf '%s ALL=(root) NOPASSWD: /usr/bin/pacman, /usr/bin/paru\n' '${selected_user}' > /etc/sudoers.d/pve-autoupdate
+                sudo_cmds='/usr/bin/pacman'
+                [ -x /usr/bin/paru ] && sudo_cmds=\"\${sudo_cmds}, /usr/bin/paru\"
+                [ -x /usr/bin/yay ]  && sudo_cmds=\"\${sudo_cmds}, /usr/bin/yay\"
+                printf '%s ALL=(root) NOPASSWD: %s\n' '${selected_user}' \"\${sudo_cmds}\" > /etc/sudoers.d/pve-autoupdate
                 chmod 0440 /etc/sudoers.d/pve-autoupdate
                 if visudo -cf /etc/sudoers.d/pve-autoupdate >/dev/null 2>&1; then
                     echo 'SUDO_OK'
@@ -295,22 +312,21 @@ configure_arch_aur_for_vm() {
         unset pass_b64
 
         if [[ "${sudo_res}" == "SUDO_OK" ]]; then
-            msg_ok "Password verified & passwordless sudo for pacman/paru configured for '${selected_user}' in VM ${vmid}"
-            echo "${vmid}:${selected_user}"
+            msg_ok "Password verified & passwordless sudo configured for '${selected_user}' (${selected_helper}) in VM ${vmid}"
+            echo "${vmid}:${selected_user}:${selected_helper}"
             return 0
         else
             msg_err "Password verification failed for '${selected_user}' in VM ${vmid} (${sudo_res:-unknown})."
             local retry_pw
             read -rp "   Try password again? [Y/N, default: Y]: " retry_pw
             if [[ ! "${retry_pw:-Y}" =~ ^[JjYy]$ ]]; then
-                msg_warn "Skipping paru AUR setup for VM ${vmid}."
+                msg_warn "Skipping ${selected_helper} AUR setup for VM ${vmid}."
                 return 0
             fi
         fi
     done
 }
 
-# Deploy /usr/local/bin/pve-vm-update.sh into a VM from the downloaded scripts directory
 deploy_guest_script_to_vm() {
     local vmid="$1"
     local guest_src="${INSTALL_DIR}/pve-vm-update.sh"
@@ -347,7 +363,6 @@ audit_existing_cronjobs() {
 
     local found_any=0
 
-    # 1. Check root user crontab
     local root_cron_lines
     root_cron_lines=$(crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true)
     if [[ -n "${root_cron_lines}" ]]; then
@@ -366,7 +381,6 @@ audit_existing_cronjobs() {
         done <<< "${root_cron_lines}"
     fi
 
-    # 2. Check custom files in /etc/cron.d/
     for f in /etc/cron.d/*; do
         [[ -f "$f" ]] || continue
         local bname
@@ -389,7 +403,6 @@ audit_existing_cronjobs() {
         fi
     done
 
-    # 3. Check custom scripts in /etc/cron.{hourly,daily,weekly,monthly}/
     for dir in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly; do
         [[ -d "$dir" ]] || continue
         for f in "$dir"/*; do
@@ -686,7 +699,6 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
         read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
         if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
             USE_EXISTING_CONFIG="true"
-            # Even when keeping config, update pve-vm-update.sh inside active VMs if reachable
             for vmid in ${INCLUDED_VMIDS:-}; do
                 if qm agent "$vmid" ping >/dev/null 2>&1; then
                     deploy_guest_script_to_vm "${vmid}" || true
@@ -705,9 +717,6 @@ fi
 # 3. Full Interactive Setup (runs if config missing/invalid or user declined)
 # ---------------------------------------------------------------------------
 if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
-    # -----------------------------------------------------------------------
-    # 3a. Server Identification
-    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   🏷️  Server Identification${CL}"
@@ -717,9 +726,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     SERVER_NAME="${INPUT_SERVER_NAME:-${DEFAULT_SERVER_NAME}}"
     msg_ok "Server name set to: ${SERVER_NAME}"
 
-    # -----------------------------------------------------------------------
-    # 3b. LXC Discovery & Selection
-    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   📦 Detected LXC Containers on this Host${CL}"
@@ -766,9 +772,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         fi
     fi
 
-    # -----------------------------------------------------------------------
-    # 3c. VM Discovery & Selection
-    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   🖥️  Detected Virtual Machines (VMs) on this Host${CL}"
@@ -877,9 +880,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         msg_ok "No VMs selected for updates (all VMs will be skipped)"
     fi
 
-    # -----------------------------------------------------------------------
-    # 3d. Maintenance, Backups/Snapshots, Logs & Reboot Options
-    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   ⚙️  Maintenance, Backups/Snapshots, Logs & Reboot Options${CL}"
@@ -1018,9 +1018,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     UPDATE_LXC_APPS="${UPDATE_LXC_APPS:-true}"
     UPDATE_VMS="${UPDATE_VMS:-true}"
 
-    # -----------------------------------------------------------------------
-    # 3e. Configure & verify selected VMs (incl. CachyOS / Arch AUR user)
-    # -----------------------------------------------------------------------
     PREV_ARCH_AUR_USERS="${ARCH_AUR_USERS:-}"
     ARCH_AUR_USERS=""
     if [[ -n "${INCLUDED_VMIDS}" ]]; then
@@ -1074,7 +1071,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             fi
             msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
 
-            # Check for CachyOS / Arch Linux + paru and configure AUR user & sudoers
             aur_entry=$(configure_arch_aur_for_vm "${vmid}" "${PREV_ARCH_AUR_USERS}")
             if [[ -n "${aur_entry}" ]]; then
                 ARCH_AUR_USERS="${ARCH_AUR_USERS} ${aur_entry}"
@@ -1108,9 +1104,6 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     fi
     ARCH_AUR_USERS=$(echo "${ARCH_AUR_USERS}" | xargs)
 
-    # -----------------------------------------------------------------------
-    # 3f. Email Notification Setup & Verification (SMTP / msmtp)
-    # -----------------------------------------------------------------------
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     echo -e "${BOLD}   📧 Email Notifications (SMTP / msmtp)${CL}"
@@ -1275,9 +1268,6 @@ EOF
         msg_info "Email notifications skipped."
     fi
 
-    # -----------------------------------------------------------------------
-    # 3g. Write configuration file (/opt/proxmox-autoupdate/config.env)
-    # -----------------------------------------------------------------------
     echo ""
     msg_info "Writing configuration to ${CONFIG_FILE}"
     cat <<EOF > "${CONFIG_FILE}"
@@ -1334,7 +1324,7 @@ EXCLUDED_VMIDS="${EXCLUDED_VMIDS}"
 # Actively managed VM IDs (informational reference)
 INCLUDED_VMIDS="${INCLUDED_VMIDS}"
 
-# Space-separated VMID:USERNAME pairs for CachyOS/Arch AUR updates via paru (e.g., "106:cachyos")
+# Space-separated VMID:USERNAME[:HELPER] entries for Arch/CachyOS AUR updates (e.g., "106:cachyos:paru")
 ARCH_AUR_USERS="${ARCH_AUR_USERS}"
 
 # Enable Proxmox VE host updates (true/false)
@@ -1386,7 +1376,7 @@ echo -e " • Install Path          : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration         : ${BOLD}${CONFIG_FILE}${CL}"
 echo -e " • Self-Update           : ${BOLD}${SELF_UPDATE}${CL}"
 echo -e " • Auto-Start Stopped VMs: ${BOLD}${AUTO_START_STOPPED_VMS}${CL}"
-echo -e " • Arch/CachyOS AUR Users: ${BOLD}${ARCH_AUR_USERS:-none}${CL}"
+echo -e " • Arch AUR Users/Helper : ${BOLD}${ARCH_AUR_USERS:-none}${CL}"
 echo -e " • Pre-vzdump Backup     : ${BOLD}${CREATE_VZDUMP} (${BACKUP_STORAGE_ID:-none})${CL}"
 echo -e " • Pre-Snapshots         : ${BOLD}${CREATE_SNAPSHOTS} (max ${MAX_SNAPSHOTS})${CL}"
 echo -e " • Disk Cleanup          : ${BOLD}${CLEANUP_CACHES}${CL}"

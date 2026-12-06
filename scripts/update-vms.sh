@@ -17,6 +17,8 @@ EXCLUDED_VMIDS="${EXCLUDED_VMIDS:-}"
 INCLUDED_VMIDS="${INCLUDED_VMIDS:-}"
 ARCH_AUR_USERS="${ARCH_AUR_USERS:-}"
 AUTO_START_STOPPED_VMS="${AUTO_START_STOPPED_VMS:-false}"
+VM_BOOT_TIMEOUT="${VM_BOOT_TIMEOUT:-120}"
+VM_BOOT_GRACE_SEC="${VM_BOOT_GRACE_SEC:-10}"
 CREATE_VZDUMP="${CREATE_VZDUMP:-false}"
 BACKUP_STORAGE_ID="${BACKUP_STORAGE_ID:-}"
 CREATE_SNAPSHOTS="${CREATE_SNAPSHOTS:-false}"
@@ -67,6 +69,20 @@ is_appliance_vm() {
     echo "$combined" | grep -qiE 'truenas|haos|home[-_]?assistant|opnsense|pfsense|openwrt|unifi|umbrel|casaos|hassos|appliance'
 }
 
+wait_for_qga() {
+    local vmid="$1"
+    local timeout_sec="${2:-120}"
+    local elapsed=0
+    while [[ ${elapsed} -lt ${timeout_sec} ]]; do
+        if qm agent "${vmid}" ping >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 3
+        elapsed=$((elapsed + 3))
+    done
+    return 1
+}
+
 if [[ "${UPDATE_VMS:-true}" != "true" ]]; then
     log_msg "[VMs] VM updates disabled in config.env – skipping."
     exit 0
@@ -76,7 +92,7 @@ if ! command -v qm >/dev/null 2>&1; then
     exit 0
 fi
 
-log_msg "--- Starting QEMU VM Updates (via QEMU Guest Agent) ---"
+log_msg "--- Starting QEMU VM Updates (via QEMU Guest Agent, boot_timeout=${VM_BOOT_TIMEOUT}s, grace=${VM_BOOT_GRACE_SEC}s) ---"
 
 while read -r vmid status; do
     [[ -z "${vmid}" ]] && continue
@@ -107,10 +123,12 @@ while read -r vmid status; do
     was_stopped=0
     if [[ "${status}" != "running" ]]; then
         if [[ "${AUTO_START_STOPPED_VMS}" == "true" ]]; then
-            log_msg "[VM ${vmid} - ${vname}] VM stopped – starting temporarily for updates..."
+            log_msg "[VM ${vmid} - ${vname}] VM stopped – starting and waiting up to ${VM_BOOT_TIMEOUT}s for boot & QGA..."
             if qm start "${vmid}" >/dev/null 2>&1; then
                 was_stopped=1
-                sleep 15
+                if [[ "${VM_BOOT_GRACE_SEC}" =~ ^[0-9]+$ ]] && [[ "${VM_BOOT_GRACE_SEC}" -gt 0 ]]; then
+                    sleep "${VM_BOOT_GRACE_SEC}"
+                fi
             else
                 log_msg "ERROR: [VM ${vmid} - ${vname}] Could not start VM."
                 continue
@@ -122,16 +140,12 @@ while read -r vmid status; do
     fi
 
     qga_ok=0
-    for _ in $(seq 1 15); do
-        if qm agent "${vmid}" ping >/dev/null 2>&1; then
-            qga_ok=1
-            break
-        fi
-        sleep 2
-    done
+    if wait_for_qga "${vmid}" "${VM_BOOT_TIMEOUT}"; then
+        qga_ok=1
+    fi
 
     if [[ ${qga_ok} -eq 0 ]]; then
-        log_msg "WARNING: [VM ${vmid} - ${vname}] QEMU Guest Agent not reachable – skipping."
+        log_msg "WARNING: [VM ${vmid} - ${vname}] QEMU Guest Agent not reachable after ${VM_BOOT_TIMEOUT}s – skipping."
         [[ ${was_stopped} -eq 1 ]] && qm shutdown "${vmid}" >/dev/null 2>&1 || true
         continue
     fi

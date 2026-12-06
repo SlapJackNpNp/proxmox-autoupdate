@@ -126,7 +126,7 @@ send_notification_email() {
     if [[ "${status_flag}" -eq 1 ]]; then
         subject_tag="ERROR / WARNING"
         body_intro="An error or warning occurred during the automated update run."
-        log_excerpt=$(grep -iE -C 2 "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${RUN_LOG}" | tail -n 60 || true)
+        log_excerpt=$(grep -E -C 2 "[Ww][Aa][Rr][Nn][Uu][Nn][Gg]:|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]:|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Ii][Ll][Ee][Dd]|^E: |dpkg: error|pacman: error" "${RUN_LOG}" | tail -n 60 || true)
     else
         subject_tag="OK"
         body_intro="All scheduled Proxmox host, LXC container, application, and VM updates completed successfully without errors."
@@ -151,7 +151,7 @@ send_notification_email() {
         echo "${log_excerpt}"
         echo ""
         echo "Full log available on the host at: ${LOG_FILE}"
-    } | msmtp "${NOTIFY_EMAIL}"
+    } | msmtp "${NOTIFY_EMAIL}" || echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: Failed to send notification email via msmtp." >> "${LOG_FILE}"
 }
 
 # ---------------------------------------------------------------------------
@@ -207,7 +207,7 @@ send_notification_email() {
     echo "====================================================================="
 } 2>&1 | tee -a "${LOG_FILE}" "${RUN_LOG}"
 
-if grep -qiE "WARNUNG:|WARNING:|ERROR:|FAILED|E: |dpkg: error|pacman: error" "${RUN_LOG}"; then
+if grep -E "[Ww][Aa][Rr][Nn][Uu][Nn][Gg]:|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]:|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Ii][Ll][Ee][Dd]|^E: |dpkg: error|pacman: error" "${RUN_LOG}"; then
     HAS_ERROR=1
 fi
 

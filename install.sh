@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_8"
+SCRIPT_VERSION="261206_9"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
 CONFIG_FILE="${INSTALL_DIR}/config.env"
 CRON_FILE="/etc/cron.d/proxmox-autoupdate"
+SCHEDULE_BIN="/usr/local/bin/proxmox-autoupdate-schedule"
 LOG_FILE="/var/log/proxmox-autoupdate.log"
 MSMTP_CONF="/etc/msmtprc"
 
@@ -53,6 +54,282 @@ is_valid_aur_map() {
         fi
     done
     return 0
+}
+
+day_to_cron_num() {
+    local d="${1,,}"
+    d=$(echo "$d" | xargs)
+    case "$d" in
+        sun|son) echo "0" ;;
+        mon|mon) echo "1" ;;
+        tue|die|tues) echo "2" ;;
+        wed|mit) echo "3" ;;
+        thu|don|thur|thurs) echo "4" ;;
+        fri|fre) echo "5" ;;
+        sat|sam) echo "6" ;;
+        *) return 1 ;;
+    esac
+}
+
+parse_update_days_to_cron() {
+    local raw="${1,,}"
+    raw=$(echo "$raw" | xargs)
+    if [[ -z "$raw" || "$raw" == "daily" || "$raw" == "all" || "$raw" == "*" ]]; then
+        echo "*"
+        return 0
+    fi
+
+    local nums=()
+    IFS=';' read -ra parts <<< "$raw"
+    for part in "${parts[@]}"; do
+        part=$(echo "$part" | xargs)
+        [[ -z "$part" ]] && continue
+        if [[ "$part" == *"-"* ]]; then
+            local start_d="${part%-*}"
+            local end_d="${part#*-}"
+            local s_num e_num
+            s_num=$(day_to_cron_num "$start_d") || return 1
+            e_num=$(day_to_cron_num "$end_d") || return 1
+            if [[ "$s_num" -le "$e_num" ]]; then
+                for ((n=s_num; n<=e_num; n++)); do
+                    nums+=("$n")
+                done
+            else
+                for ((n=s_num; n<=6; n++)); do nums+=("$n"); done
+                for ((n=0; n<=e_num; n++)); do nums+=("$n"); done
+            fi
+        else
+            local num
+            num=$(day_to_cron_num "$part") || return 1
+            nums+=("$num")
+        fi
+    done
+
+    [[ ${#nums[@]} -eq 0 ]] && return 1
+    printf '%s\n' "${nums[@]}" | sort -nu | paste -sd',' -
+}
+
+normalize_update_days() {
+    local raw="${1,,}"
+    raw=$(echo "$raw" | xargs)
+    if [[ -z "$raw" || "$raw" == "daily" || "$raw" == "all" || "$raw" == "*" ]]; then
+        echo "sun; mon; tue; wed; thu; fri; sat"
+        return 0
+    fi
+    if [[ "$raw" == "mon-fri" ]]; then
+        echo "mon; tue; wed; thu; fri"
+        return 0
+    fi
+    local out=()
+    IFS=';' read -ra parts <<< "$raw"
+    for part in "${parts[@]}"; do
+        part=$(echo "$part" | xargs)
+        [[ -z "$part" ]] && continue
+        out+=("$part")
+    done
+    local joined
+    joined=$(printf '%s; ' "${out[@]}")
+    echo "${joined%; }"
+}
+
+normalize_and_validate_times() {
+    local raw="$1"
+    local normalized=()
+    IFS=';' read -ra parts <<< "$raw"
+    for t in "${parts[@]}"; do
+        t=$(echo "$t" | xargs)
+        [[ -z "$t" ]] && continue
+        if ! [[ "$t" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+            return 1
+        fi
+        local hh="${BASH_REMATCH[1]}"
+        local mm="${BASH_REMATCH[2]}"
+        hh=$(printf "%02d" "$((10#$hh))")
+        mm=$(printf "%02d" "$((10#$mm))")
+        normalized+=("${hh}:${mm}")
+    done
+    [[ ${#normalized[@]} -eq 0 ]] && return 1
+    local joined
+    joined=$(printf '%s; ' "${normalized[@]}")
+    echo "${joined%; }"
+}
+
+prompt_update_schedule() {
+    local cur_days="${1:-sun}"
+    local cur_times="${2:-03:00}"
+
+    echo ""
+    echo -e " ${INFO} Select update days using 3-letter codes separated by ';' (e.g. ${BOLD}sun; wed; fri${CL} or ${BOLD}mon-fri${CL} or ${BOLD}daily${CL}):"
+    echo "   Codes: sun, mon, tue, wed, thu, fri, sat"
+    while true; do
+        read -rp "   Update days [${cur_days}]: " inp_days
+        inp_days="${inp_days:-${cur_days}}"
+        local norm_days cron_dow
+        norm_days=$(normalize_update_days "${inp_days}") || { msg_err "Invalid day format '${inp_days}'. Use e.g. sun; wed; fri or mon-fri."; continue; }
+        cron_dow=$(parse_update_days_to_cron "${norm_days}") || { msg_err "Invalid day code in '${inp_days}'. Use 3-letter codes: sun, mon, tue, wed, thu, fri, sat."; continue; }
+        UPDATE_DAYS="${norm_days}"
+        break
+    done
+
+    echo ""
+    echo -e " ${INFO} Enter update time(s) in HH:MM (24h) separated by ';' (e.g. ${BOLD}03:00${CL} or ${BOLD}03:00; 15:30${CL}):"
+    while true; do
+        read -rp "   Update time(s) [${cur_times}]: " inp_times
+        inp_times="${inp_times:-${cur_times}}"
+        local norm_times
+        norm_times=$(normalize_and_validate_times "${inp_times}") || { msg_err "Invalid time format '${inp_times}'. Use HH:MM (00:00-23:59), separated by ';'."; continue; }
+        UPDATE_TIMES="${norm_times}"
+        break
+    done
+}
+
+write_schedule_cron_file() {
+    local days_str="${1:-sun}"
+    local times_str="${2:-03:00}"
+    local cron_dow
+    cron_dow=$(parse_update_days_to_cron "${days_str}") || cron_dow="0"
+
+    {
+        echo "SHELL=/bin/bash"
+        echo "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin"
+        IFS=';' read -ra t_arr <<< "${times_str}"
+        for t in "${t_arr[@]}"; do
+            t=$(echo "$t" | xargs)
+            [[ -z "$t" ]] && continue
+            local hh="${t%:*}"
+            local mm="${t#*:}"
+            local m_num=$((10#$mm))
+            local h_num=$((10#$hh))
+            echo "${m_num} ${h_num} * * ${cron_dow} root ${INSTALL_DIR}/run-all-updates.sh"
+        done
+    } > "${CRON_FILE}"
+    chmod 644 "${CRON_FILE}"
+}
+
+install_schedule_cli() {
+    cat <<EOF > "${SCHEDULE_BIN}"
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_FILE="${CONFIG_FILE}"
+CRON_FILE="${CRON_FILE}"
+INSTALL_DIR="${INSTALL_DIR}"
+
+if [[ \$EUID -ne 0 ]]; then
+    echo "This command must be run as root on the Proxmox host." >&2
+    exit 1
+fi
+
+if [[ -f "\${CONFIG_FILE}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "\${CONFIG_FILE}"
+    set +a
+fi
+
+UPDATE_DAYS="\${UPDATE_DAYS:-sun}"
+UPDATE_TIMES="\${UPDATE_TIMES:-03:00}"
+
+echo "=== Proxmox Auto-Update Schedule Configuration ==="
+echo "Current schedule : Days='\${UPDATE_DAYS}' | Times='\${UPDATE_TIMES}'"
+echo "Enter days using 3-letter codes separated by ';' (e.g. sun; wed; fri, mon-fri, daily):"
+while true; do
+    read -rp "Update days [\${UPDATE_DAYS}]: " d_in
+    d_in="\${d_in:-\${UPDATE_DAYS}}"
+    if [[ "\${d_in,,}" == "daily" || "\${d_in,,}" == "all" || "\${d_in}" == "*" ]]; then
+        dow="*"
+        UPDATE_DAYS="sun; mon; tue; wed; thu; fri; sat"
+        break
+    fi
+    if [[ "\${d_in,,}" == "mon-fri" ]]; then
+        dow="1-5"
+        UPDATE_DAYS="mon; tue; wed; thu; fri"
+        break
+    fi
+    nums=()
+    cleaned=()
+    ok=1
+    IFS=';' read -ra parts <<< "\${d_in,,}"
+    for p in "\${parts[@]}"; do
+        p=\$(echo "\$p" | xargs)
+        [[ -z "\$p" ]] && continue
+        case "\$p" in
+            sun|son) nums+=(0); cleaned+=("sun") ;;
+            mon)     nums+=(1); cleaned+=("mon") ;;
+            tue|die) nums+=(2); cleaned+=("tue") ;;
+            wed|mit) nums+=(3); cleaned+=("wed") ;;
+            thu|don) nums+=(4); cleaned+=("thu") ;;
+            fri|fre) nums+=(5); cleaned+=("fri") ;;
+            sat|sam) nums+=(6); cleaned+=("sat") ;;
+            *) ok=0; break ;;
+        esac
+    done
+    if [[ \$ok -eq 1 && \${#nums[@]} -gt 0 ]]; then
+        dow=\$(printf '%s\n' "\${nums[@]}" | sort -nu | paste -sd',' -)
+        UPDATE_DAYS=\$(printf '%s; ' "\${cleaned[@]}")
+        UPDATE_DAYS="\${UPDATE_DAYS%; }"
+        break
+    fi
+    echo "Invalid input. Use 3-letter day codes (sun, mon, tue, wed, thu, fri, sat) separated by ';'."
+done
+
+echo "Enter update time(s) in HH:MM separated by ';' (e.g. 03:00 or 03:00; 15:30):"
+while true; do
+    read -rp "Update time(s) [\${UPDATE_TIMES}]: " t_in
+    t_in="\${t_in:-\${UPDATE_TIMES}}"
+    t_clean=()
+    ok=1
+    IFS=';' read -ra t_parts <<< "\${t_in}"
+    for tp in "\${t_parts[@]}"; do
+        tp=\$(echo "\$tp" | xargs)
+        [[ -z "\$tp" ]] && continue
+        if ! [[ "\$tp" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+            ok=0; break
+        fi
+        hh=\$(printf "%02d" "\$((10#\${BASH_REMATCH[1]}))")
+        mm=\$(printf "%02d" "\$((10#\${BASH_REMATCH[2]}))")
+        t_clean+=("\${hh}:\${mm}")
+    done
+    if [[ \$ok -eq 1 && \${#t_clean[@]} -gt 0 ]]; then
+        UPDATE_TIMES=\$(printf '%s; ' "\${t_clean[@]}")
+        UPDATE_TIMES="\${UPDATE_TIMES%; }"
+        break
+    fi
+    echo "Invalid time format. Use HH:MM (00:00-23:59), separated by ';'."
+done
+
+mkdir -p "\${INSTALL_DIR}"
+touch "\${CONFIG_FILE}"
+for key in UPDATE_DAYS UPDATE_TIMES; do
+    val="\${!key}"
+    esc=\$(printf '%s' "\${val}" | sed 's/[&/\\\\]/\\\\&/g')
+    if grep -qE "^\${key}=" "\${CONFIG_FILE}"; then
+        sed -i "s|^\${key}=.*|\${key}=\"\${esc}\"|" "\${CONFIG_FILE}"
+    else
+        printf '%s="%s"\n' "\${key}" "\${val}" >> "\${CONFIG_FILE}"
+    fi
+done
+
+{
+    echo "SHELL=/bin/bash"
+    echo "PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin"
+    IFS=';' read -ra final_times <<< "\${UPDATE_TIMES}"
+    for ft in "\${final_times[@]}"; do
+        ft=\$(echo "\$ft" | xargs)
+        [[ -z "\$ft" ]] && continue
+        hh="\${ft%:*}"
+        mm="\${ft#*:}"
+        echo "\$((10#\$mm)) \$((10#\$hh)) * * \${dow} root \${INSTALL_DIR}/run-all-updates.sh"
+    done
+} > "\${CRON_FILE}"
+chmod 644 "\${CRON_FILE}"
+
+echo "Updated schedule saved to \${CONFIG_FILE} and \${CRON_FILE}:"
+echo "  Days  : \${UPDATE_DAYS} (cron DoW: \${dow})"
+echo "  Times : \${UPDATE_TIMES}"
+EOF
+    chmod 0755 "${SCHEDULE_BIN}"
+    ln -sf "${SCHEDULE_BIN}" /usr/local/bin/pve-schedule
 }
 
 upsert_config_kv() {
@@ -711,7 +988,7 @@ fi
 header
 
 # ---------------------------------------------------------------------------
-# 1. Download / Update core scripts
+# 1. Download / Update core scripts & schedule CLI
 # ---------------------------------------------------------------------------
 msg_info "Preparing installation directory ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
@@ -732,6 +1009,9 @@ for script in "${SCRIPTS[@]}"; do
     chmod +x "${INSTALL_DIR}/${script}"
     msg_ok "${script} installed"
 done
+
+install_schedule_cli
+msg_ok "Schedule CLI installed (${SCHEDULE_BIN} & /usr/local/bin/pve-schedule)"
 
 # ---------------------------------------------------------------------------
 # 2. Validate existing config.env (full vs. delta upgrade vs. fresh setup)
@@ -767,6 +1047,8 @@ NEW_NON_EMPTY=(
     "AUTO_START_STOPPED_VMS"
     "VM_BOOT_TIMEOUT"
     "VM_BOOT_GRACE_SEC"
+    "UPDATE_DAYS"
+    "UPDATE_TIMES"
 )
 NEW_DEFINED=(
     "BACKUP_STORAGE_ID"
@@ -832,6 +1114,8 @@ fi
 
 VM_BOOT_TIMEOUT="${VM_BOOT_TIMEOUT:-120}"
 VM_BOOT_GRACE_SEC="${VM_BOOT_GRACE_SEC:-10}"
+UPDATE_DAYS="${UPDATE_DAYS:-sun}"
+UPDATE_TIMES="${UPDATE_TIMES:-03:00}"
 
 USE_EXISTING_CONFIG="false"
 echo ""
@@ -841,6 +1125,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
     echo -e "${BL}---------------------------------------------------------------------${CL}"
     printf " • %-24s : %s\n" "Installer Version" "${VERSION_TAG}"
     printf " • %-24s : %s\n" "Server Name" "${SERVER_NAME}"
+    printf " • %-24s : %s\n" "Update Days" "${UPDATE_DAYS}"
+    printf " • %-24s : %s\n" "Update Time(s)" "${UPDATE_TIMES}"
     printf " • %-24s : %s\n" "Self-Update Scripts" "${SELF_UPDATE}"
     printf " • %-24s : %s\n" "Excluded LXC CTIDs" "${EXCLUDED_CTIDS:-none}"
     printf " • %-24s : %s\n" "Active VMIDs" "${INCLUDED_VMIDS:-none}"
@@ -951,6 +1237,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
                 ARCH_AUR_USERS=$(echo "${NEW_AUR_MAP}" | xargs)
             fi
 
+            prompt_update_schedule "${UPDATE_DAYS}" "${UPDATE_TIMES}"
+
             upsert_config_kv "NOTIFY_MODE" "${NOTIFY_MODE}" "${CONFIG_FILE}"
             upsert_config_kv "CREATE_VZDUMP" "${CREATE_VZDUMP}" "${CONFIG_FILE}"
             upsert_config_kv "BACKUP_STORAGE_ID" "${BACKUP_STORAGE_ID:-}" "${CONFIG_FILE}"
@@ -959,6 +1247,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             upsert_config_kv "VM_BOOT_TIMEOUT" "${VM_BOOT_TIMEOUT}" "${CONFIG_FILE}"
             upsert_config_kv "VM_BOOT_GRACE_SEC" "${VM_BOOT_GRACE_SEC}" "${CONFIG_FILE}"
             upsert_config_kv "ARCH_AUR_USERS" "${ARCH_AUR_USERS:-}" "${CONFIG_FILE}"
+            upsert_config_kv "UPDATE_DAYS" "${UPDATE_DAYS}" "${CONFIG_FILE}"
+            upsert_config_kv "UPDATE_TIMES" "${UPDATE_TIMES}" "${CONFIG_FILE}"
             msg_ok "New options saved to ${CONFIG_FILE}; existing settings preserved!"
         else
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
@@ -987,6 +1277,8 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             upsert_config_kv "ARCH_AUR_USERS" "${ARCH_AUR_USERS:-}" "${CONFIG_FILE}"
             upsert_config_kv "VM_BOOT_TIMEOUT" "${VM_BOOT_TIMEOUT}" "${CONFIG_FILE}"
             upsert_config_kv "VM_BOOT_GRACE_SEC" "${VM_BOOT_GRACE_SEC}" "${CONFIG_FILE}"
+            upsert_config_kv "UPDATE_DAYS" "${UPDATE_DAYS}" "${CONFIG_FILE}"
+            upsert_config_kv "UPDATE_TIMES" "${UPDATE_TIMES}" "${CONFIG_FILE}"
             msg_ok "Existing configuration confirmed and retained!"
         else
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
@@ -1008,6 +1300,13 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
     read -rp "Enter a friendly name for this Proxmox server [${DEFAULT_SERVER_NAME}]: " INPUT_SERVER_NAME
     SERVER_NAME="${INPUT_SERVER_NAME:-${DEFAULT_SERVER_NAME}}"
     msg_ok "Server name set to: ${SERVER_NAME}"
+
+    echo ""
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    echo -e "${BOLD}   🕒 Update Schedule (Days & Times)${CL}"
+    echo -e "${BL}---------------------------------------------------------------------${CL}"
+    prompt_update_schedule "${UPDATE_DAYS}" "${UPDATE_TIMES}"
+    msg_ok "Schedule set: Days='${UPDATE_DAYS}' | Times='${UPDATE_TIMES}'"
 
     echo ""
     echo -e "${BL}---------------------------------------------------------------------${CL}"
@@ -1510,6 +1809,10 @@ EOF
 # Friendly server identifier included in logs and email alerts
 SERVER_NAME="${SERVER_NAME}"
 
+# Update days (3-letter codes separated by ';', e.g., "sun; wed; fri") and times (HH:MM separated by ';')
+UPDATE_DAYS="${UPDATE_DAYS}"
+UPDATE_TIMES="${UPDATE_TIMES}"
+
 # Email notification settings (SMTP credentials are stored in /etc/msmtprc)
 NOTIFY_ON_ERROR="${NOTIFY_ON_ERROR}"
 NOTIFY_MODE="${NOTIFY_MODE}"
@@ -1587,18 +1890,14 @@ fi
 audit_existing_cronjobs
 
 echo ""
-if [[ "${USE_EXISTING_CONFIG}" == "true" && -f "${CRON_FILE}" ]]; then
-    msg_ok "Existing weekly cronjob preserved (${CRON_FILE})"
+if [[ "${USE_EXISTING_CONFIG}" == "true" && -f "${CRON_FILE}" && -z "${missing_new[*]:-}" ]]; then
+    write_schedule_cron_file "${UPDATE_DAYS}" "${UPDATE_TIMES}"
+    msg_ok "Existing weekly cronjob preserved & synced with schedule (${CRON_FILE})"
 else
-    read -rp "Enable automatic Proxmox Auto-Update cronjob (every Sunday at 03:00 AM)? [Y/N, default: Y]: " ENABLE_CRON
+    read -rp "Enable automatic Proxmox Auto-Update cronjob based on '${UPDATE_DAYS}' at '${UPDATE_TIMES}'? [Y/N, default: Y]: " ENABLE_CRON
     if [[ "${ENABLE_CRON:-Y}" =~ ^[JjYy]$ ]]; then
-        cat <<EOF > "${CRON_FILE}"
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-0 3 * * 0 root ${INSTALL_DIR}/run-all-updates.sh
-EOF
-        chmod 644 "${CRON_FILE}"
-        msg_ok "Cronjob configured (${CRON_FILE})"
+        write_schedule_cron_file "${UPDATE_DAYS}" "${UPDATE_TIMES}"
+        msg_ok "Cronjob configured (${CRON_FILE}: Days='${UPDATE_DAYS}', Times='${UPDATE_TIMES}')"
     else
         rm -f "${CRON_FILE}"
         msg_warn "Cronjob was not enabled."
@@ -1611,6 +1910,8 @@ echo -e "${GN}${BOLD}   ✔️ Installation & Setup Completed Successfully!${CL}
 echo -e "${BL}=====================================================================${CL}"
 echo -e " • Installer Version     : ${BOLD}${VERSION_TAG}${CL}"
 echo -e " • Server Name           : ${BOLD}${SERVER_NAME}${CL}"
+echo -e " • Schedule Days/Times   : ${BOLD}${UPDATE_DAYS} | ${UPDATE_TIMES}${CL}"
+echo -e " • Schedule Command      : ${BOLD}proxmox-autoupdate-schedule${CL}"
 echo -e " • Install Path          : ${BOLD}${INSTALL_DIR}${CL}"
 echo -e " • Configuration         : ${BOLD}${CONFIG_FILE}${CL}"
 echo -e " • Self-Update           : ${BOLD}${SELF_UPDATE}${CL}"

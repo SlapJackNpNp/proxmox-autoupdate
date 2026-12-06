@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_3"
+SCRIPT_VERSION="261206_4"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -53,6 +53,65 @@ is_appliance_vm() {
         return 0
     fi
     return 1
+}
+
+ensure_lxc_running() {
+    local ctid="$1"
+    local cur_status
+    cur_status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
+    if [[ "${cur_status}" == "running" ]]; then
+        echo "0"
+        return 0
+    fi
+    msg_info "Starting LXC ${ctid} temporarily for inspection" >&2
+    if pct start "$ctid" >/dev/null 2>&1; then
+        sleep 3
+        echo "1"
+        return 0
+    fi
+    msg_warn "Could not start LXC ${ctid}" >&2
+    echo "0"
+    return 1
+}
+
+restore_lxc_state() {
+    local ctid="$1"
+    local started_by_us="$2"
+    if [[ "${started_by_us}" == "1" ]]; then
+        msg_info "Restoring LXC ${ctid} to stopped state" >&2
+        if ! pct shutdown "$ctid" --timeout 30 >/dev/null 2>&1; then
+            pct stop "$ctid" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+ensure_vm_running() {
+    local vmid="$1"
+    local cur_status
+    cur_status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
+    if [[ "${cur_status}" == "running" ]]; then
+        echo "0"
+        return 0
+    fi
+    msg_info "Starting VM ${vmid} temporarily for configuration" >&2
+    if qm start "$vmid" >/dev/null 2>&1; then
+        echo "1"
+        return 0
+    fi
+    msg_err "Could not start VM ${vmid}" >&2
+    echo "0"
+    return 1
+}
+
+restore_vm_state() {
+    local vmid="$1"
+    local started_by_us="$2"
+    if [[ "${started_by_us}" == "1" ]]; then
+        msg_info "Restoring VM ${vmid} to stopped state" >&2
+        if ! qm shutdown "$vmid" --timeout 60 >/dev/null 2>&1; then
+            qm stop "$vmid" >/dev/null 2>&1 || true
+        fi
+    fi
 }
 
 detect_lxc_apps() {
@@ -170,11 +229,10 @@ configure_arch_aur_for_vm() {
     vm_name="${vm_name:-vm-${vmid}}"
 
     if ! qm agent "$vmid" ping >/dev/null 2>&1; then
-        msg_warn "VM ${vmid} (${vm_name}) is not reachable via QGA – skipping AUR user detection."
+        msg_warn "VM ${vmid} (${vm_name}) is not reachable via QGA – skipping AUR user detection." >&2
         return 0
     fi
 
-    # Detect Arch-based OS and installed AUR helper(s): paru and/or yay
     local arch_info
     arch_info=$(qm guest exec "$vmid" -- /bin/bash -c '
         is_arch="no"
@@ -196,7 +254,7 @@ configure_arch_aur_for_vm() {
     fi
 
     if [[ "${has_paru}" != "yes" && "${has_yay}" != "yes" ]]; then
-        msg_info "Arch-based OS in VM ${vmid} (${vm_name}) detected – neither 'paru' nor 'yay' installed"
+        msg_info "Arch-based OS in VM ${vmid} (${vm_name}) detected – neither 'paru' nor 'yay' installed" >&2
         return 0
     fi
 
@@ -206,14 +264,14 @@ configure_arch_aur_for_vm() {
         helper_list="${helper_list}${helper_list:+, }yay"
     fi
 
-    echo ""
-    msg_info "Arch-based OS with [${helper_list}] detected in VM ${vmid} (${vm_name})"
+    echo "" >&2
+    msg_info "Arch-based OS with [${helper_list}] detected in VM ${vmid} (${vm_name})" >&2
 
     local selected_helper=""
     if [[ "${has_paru}" == "yes" && "${has_yay}" == "yes" ]]; then
-        echo "   Both 'paru' and 'yay' are installed in VM ${vmid}:"
-        echo "   1) paru (recommended)"
-        echo "   2) yay"
+        echo "   Both 'paru' and 'yay' are installed in VM ${vmid}:" >&2
+        echo "   1) paru (recommended)" >&2
+        echo "   2) yay" >&2
         local h_choice
         read -rp "   Choose AUR helper for VM ${vmid} [1-2, default: 1]: " h_choice
         if [[ "${h_choice}" == "2" ]]; then
@@ -248,23 +306,23 @@ configure_arch_aur_for_vm() {
     done <<< "${raw_users}"
 
     if [[ ${#users_arr[@]} -eq 0 ]]; then
-        msg_warn "No non-root users (UID >= 1000) found in VM ${vmid} – AUR updates via ${selected_helper} cannot be enabled."
+        msg_warn "No non-root users (UID >= 1000) found in VM ${vmid} – AUR updates via ${selected_helper} cannot be enabled." >&2
         return 0
     fi
 
-    echo -e " ${INFO} Available users in VM ${vmid} (${BOLD}${vm_name}${CL}) for ${BOLD}${selected_helper}${CL} AUR updates:"
+    echo -e " ${INFO} Available users in VM ${vmid} (${BOLD}${vm_name}${CL}) for ${BOLD}${selected_helper}${CL} AUR updates:" >&2
     local idx=1
     local default_idx="1"
     for u in "${users_arr[@]}"; do
         if [[ -n "${prev_user}" && "${u}" == "${prev_user}" ]]; then
             default_idx="${idx}"
-            echo "   ${idx}) ${u} (current)"
+            echo "   ${idx}) ${u} (current)" >&2
         else
-            echo "   ${idx}) ${u}"
+            echo "   ${idx}) ${u}" >&2
         fi
         ((idx++))
     done
-    echo "   0) Disable ${selected_helper} AUR updates for VM ${vmid}"
+    echo "   0) Disable ${selected_helper} AUR updates for VM ${vmid}" >&2
 
     local choice
     read -rp "   Select user for ${selected_helper} updates in VM ${vmid} [0-$((idx - 1)), default: ${default_idx}]: " choice
@@ -272,19 +330,19 @@ configure_arch_aur_for_vm() {
 
     local selected_user=""
     if [[ "${choice}" == "0" ]]; then
-        msg_info "${selected_helper} AUR updates disabled for VM ${vmid}"
+        msg_info "${selected_helper} AUR updates disabled for VM ${vmid}" >&2
         return 0
     elif [[ "${choice}" =~ ^[0-9]+$ ]] && [[ "${choice}" -ge 1 ]] && [[ "${choice}" -le "${#users_arr[@]}" ]]; then
         selected_user="${users_arr[$((choice - 1))]}"
     else
-        msg_warn "Invalid choice – skipping ${selected_helper} setup for VM ${vmid}."
+        msg_warn "Invalid choice – skipping ${selected_helper} setup for VM ${vmid}." >&2
         return 0
     fi
 
     while true; do
         local user_pass=""
         read -rsp "   Enter password for '${selected_user}' in VM ${vmid} (only used once to configure sudoers, NOT stored): " user_pass
-        echo ""
+        echo "" >&2
 
         local pass_b64
         pass_b64=$(printf '%s\n' "${user_pass}" | base64 -w 0)
@@ -312,15 +370,15 @@ configure_arch_aur_for_vm() {
         unset pass_b64
 
         if [[ "${sudo_res}" == "SUDO_OK" ]]; then
-            msg_ok "Password verified & passwordless sudo configured for '${selected_user}' (${selected_helper}) in VM ${vmid}"
+            msg_ok "Password verified & passwordless sudo configured for '${selected_user}' (${selected_helper}) in VM ${vmid}" >&2
             echo "${vmid}:${selected_user}:${selected_helper}"
             return 0
         else
-            msg_err "Password verification failed for '${selected_user}' in VM ${vmid} (${sudo_res:-unknown})."
+            msg_err "Password verification failed for '${selected_user}' in VM ${vmid} (${sudo_res:-unknown})." >&2
             local retry_pw
             read -rp "   Try password again? [Y/N, default: Y]: " retry_pw
             if [[ ! "${retry_pw:-Y}" =~ ^[JjYy]$ ]]; then
-                msg_warn "Skipping ${selected_helper} AUR setup for VM ${vmid}."
+                msg_warn "Skipping ${selected_helper} AUR setup for VM ${vmid}." >&2
                 return 0
             fi
         fi
@@ -332,7 +390,7 @@ deploy_guest_script_to_vm() {
     local guest_src="${INSTALL_DIR}/pve-vm-update.sh"
 
     if [[ ! -f "${guest_src}" ]]; then
-        msg_err "Local source ${guest_src} not found – cannot deploy guest script."
+        msg_err "Local source ${guest_src} not found – cannot deploy guest script." >&2
         return 1
     fi
 
@@ -347,11 +405,110 @@ deploy_guest_script_to_vm() {
         echo '${script_b64}' | base64 -d > /usr/local/bin/pve-vm-update.sh
         chmod 0755 /usr/local/bin/pve-vm-update.sh
     " >/dev/null 2>&1; then
-        msg_ok "Updated /usr/local/bin/pve-vm-update.sh in VM ${vmid}"
+        msg_ok "Updated /usr/local/bin/pve-vm-update.sh in VM ${vmid}" >&2
         return 0
     else
-        msg_err "Failed to deploy /usr/local/bin/pve-vm-update.sh into VM ${vmid}"
+        msg_err "Failed to deploy /usr/local/bin/pve-vm-update.sh into VM ${vmid}" >&2
         return 1
+    fi
+}
+
+process_vm_for_setup() {
+    local vmid="$1"
+    local existing_map="${2:-}"
+    local do_aur_setup="${3:-true}"
+    local do_reboot_test="${4:-false}"
+
+    local vm_name
+    vm_name=$(qm config "$vmid" 2>/dev/null | awk '/^name:/ {print $2}')
+    vm_name="${vm_name:-vm-${vmid}}"
+
+    if is_appliance_vm "$vmid" "${vm_name}"; then
+        msg_warn "VM ${vmid} (${vm_name}) is an Appliance – skipping guest setup." >&2
+        return 0
+    fi
+
+    echo "" >&2
+    msg_info "Checking configuration for VM ${vmid} (${vm_name})" >&2
+
+    local started_by_us="0"
+    started_by_us=$(ensure_vm_running "$vmid")
+
+    local agent_cfg
+    agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
+    local need_reboot=0
+    case "${agent_cfg}" in
+        ""|0*)
+            msg_warn "QEMU Guest Agent is disabled in Proxmox VM hardware options for VM ${vmid}. Enabling it now" >&2
+            qm set "$vmid" --agent 1 >/dev/null
+            msg_ok "QEMU Guest Agent enabled in Proxmox VM hardware options (VM reboot required)" >&2
+            need_reboot=1
+            ;;
+        *)
+            msg_ok "QEMU Guest Agent is enabled in Proxmox VM hardware options" >&2
+            ;;
+    esac
+
+    if [[ $need_reboot -eq 1 ]]; then
+        msg_info "Restarting VM ${vmid} to apply hardware change (QGA)" >&2
+        qm stop "$vmid" >/dev/null
+        qm start "$vmid" >/dev/null
+    fi
+
+    msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 60s)" >&2
+    local qga_ready=0
+    for _ in $(seq 1 20); do
+        if qm agent "$vmid" ping >/dev/null 2>&1; then
+            qga_ready=1
+            break
+        fi
+        sleep 3
+    done
+
+    if [[ $qga_ready -eq 0 ]]; then
+        msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS." >&2
+        restore_vm_state "$vmid" "$started_by_us"
+        return 0
+    fi
+    msg_ok "QEMU Guest Agent in VM ${vmid} is reachable" >&2
+
+    local aur_entry=""
+    if [[ "${do_aur_setup}" == "true" ]]; then
+        aur_entry=$(configure_arch_aur_for_vm "${vmid}" "${existing_map}")
+    fi
+
+    msg_info "Installing local update script & systemd autostart in VM ${vmid}" >&2
+    deploy_guest_script_to_vm "${vmid}" || true
+
+    if [[ "${do_reboot_test}" == "true" ]]; then
+        local do_vm_test
+        read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/N, default: Y]: " do_vm_test
+        if [[ "${do_vm_test:-Y}" =~ ^[JjYy]$ ]]; then
+            msg_info "Rebooting VM ${vmid} for verification test" >&2
+            qm stop "$vmid" >/dev/null
+            qm start "$vmid" >/dev/null
+            local test_ok=0
+            for _ in $(seq 1 20); do
+                if qm agent "$vmid" ping >/dev/null 2>&1; then
+                    if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
+                        test_ok=1
+                        break
+                    fi
+                fi
+                sleep 3
+            done
+            if [[ $test_ok -eq 1 ]]; then
+                msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!" >&2
+            else
+                msg_err "Verification failed: VM ${vmid} did not respond in time after reboot." >&2
+            fi
+        fi
+    fi
+
+    restore_vm_state "$vmid" "$started_by_us"
+
+    if [[ -n "${aur_entry}" ]]; then
+        echo "${aur_entry}"
     fi
 }
 
@@ -669,11 +826,10 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             if [[ ! -v ARCH_AUR_USERS ]]; then
                 ARCH_AUR_USERS=""
                 for vmid in ${INCLUDED_VMIDS:-}; do
-                    aur_entry=$(configure_arch_aur_for_vm "${vmid}" "${ARCH_AUR_USERS}")
+                    aur_entry=$(process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS}" "true" "false")
                     if [[ -n "${aur_entry}" ]]; then
                         ARCH_AUR_USERS="${ARCH_AUR_USERS} ${aur_entry}"
                     fi
-                    deploy_guest_script_to_vm "${vmid}" || true
                 done
                 ARCH_AUR_USERS=$(echo "${ARCH_AUR_USERS}" | xargs)
             fi
@@ -700,8 +856,9 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
         if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
             USE_EXISTING_CONFIG="true"
             for vmid in ${INCLUDED_VMIDS:-}; do
-                if qm agent "$vmid" ping >/dev/null 2>&1; then
-                    deploy_guest_script_to_vm "${vmid}" || true
+                aur_entry=$(process_vm_for_setup "${vmid}" "${ARCH_AUR_USERS:-}" "true" "false")
+                if [[ -n "${aur_entry}" ]]; then
+                    ARCH_AUR_USERS="${aur_entry}"
                 fi
             done
             msg_ok "Existing configuration confirmed and retained!"
@@ -746,12 +903,17 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
             hostname=$(pct config "$ctid" 2>/dev/null | awk '/^hostname:/ {print $2}')
             apps=""
-            if [[ "$status" == "running" ]]; then
+            started_ct="0"
+            if [[ "$status" != "running" ]]; then
+                started_ct=$(ensure_lxc_running "$ctid")
+            fi
+            if pct status "$ctid" 2>/dev/null | grep -q "running"; then
                 detected=$(detect_lxc_apps "$ctid")
                 apps="${detected:-Standard OS}"
             else
                 apps="(stopped)"
             fi
+            restore_lxc_state "$ctid" "$started_ct"
             printf " %-6s | %-10s | %-22s | %-25s\n" "$ctid" "$status" "${hostname:-unknown}" "$apps"
         done
 
@@ -792,22 +954,33 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
             if is_appliance_vm "$vmid" "${name:-}"; then
                 APPLIANCE_VMIDS="${APPLIANCE_VMIDS} ${vmid}"
                 qga_state="Appliance (no guest OS update)"
-            elif [[ "$status" != "running" ]]; then
-                qga_state="VM stopped"
             else
+                started_vm="0"
+                if [[ "$status" != "running" ]]; then
+                    started_vm=$(ensure_vm_running "$vmid")
+                fi
                 agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
                 case "${agent_cfg}" in
                     ""|0*)
                         qga_state="Disabled in Proxmox"
                         ;;
                     *)
-                        if qm agent "$vmid" ping >/dev/null 2>&1; then
+                        qga_ping_ok=0
+                        for _ in $(seq 1 10); do
+                            if qm agent "$vmid" ping >/dev/null 2>&1; then
+                                qga_ping_ok=1
+                                break
+                            fi
+                            sleep 2
+                        done
+                        if [[ $qga_ping_ok -eq 1 ]]; then
                             qga_state="Active & reachable"
                         else
                             qga_state="Unreachable / missing"
                         fi
                         ;;
                 esac
+                restore_vm_state "$vmid" "$started_vm"
             fi
             printf " %-6s | %-10s | %-22s | %-30s\n" "$vmid" "$status" "${name:-unknown}" "$qga_state"
         done
@@ -1027,78 +1200,9 @@ if [[ "${USE_EXISTING_CONFIG}" != "true" ]]; then
         echo -e "${BL}---------------------------------------------------------------------${CL}"
 
         for vmid in ${INCLUDED_VMIDS}; do
-            echo ""
-            msg_info "Checking configuration for VM ${vmid}"
-
-            agent_cfg=$(qm config "$vmid" 2>/dev/null | awk '/^agent:/ {print $2}')
-            need_reboot=0
-            case "${agent_cfg}" in
-                ""|0*)
-                    msg_warn "QEMU Guest Agent is disabled in Proxmox VM hardware options for VM ${vmid}. Enabling it now"
-                    qm set "$vmid" --agent 1 >/dev/null
-                    msg_ok "QEMU Guest Agent enabled in Proxmox VM hardware options (VM reboot required)"
-                    need_reboot=1
-                    ;;
-                *)
-                    msg_ok "QEMU Guest Agent is enabled in Proxmox VM hardware options"
-                    ;;
-            esac
-
-            status=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
-            if [[ "$status" != "running" ]]; then
-                msg_info "Starting VM ${vmid} to perform guest setup"
-                qm start "$vmid" >/dev/null
-                need_reboot=0
-            elif [[ $need_reboot -eq 1 ]]; then
-                msg_info "Restarting VM ${vmid} to apply hardware change (QGA)"
-                qm stop "$vmid" >/dev/null
-                qm start "$vmid" >/dev/null
-            fi
-
-            msg_info "Waiting for QEMU Guest Agent in VM ${vmid} (max. 45s)"
-            qga_ready=0
-            for _ in $(seq 1 15); do
-                if qm agent "$vmid" ping >/dev/null 2>&1; then
-                    qga_ready=1
-                    break
-                fi
-                sleep 3
-            done
-
-            if [[ $qga_ready -eq 0 ]]; then
-                msg_err "QGA in VM ${vmid} is not responding. Please install 'qemu-guest-agent' manually in the guest OS."
-                continue
-            fi
-            msg_ok "QEMU Guest Agent in VM ${vmid} is reachable"
-
-            aur_entry=$(configure_arch_aur_for_vm "${vmid}" "${PREV_ARCH_AUR_USERS}")
+            aur_entry=$(process_vm_for_setup "${vmid}" "${PREV_ARCH_AUR_USERS}" "true" "true")
             if [[ -n "${aur_entry}" ]]; then
                 ARCH_AUR_USERS="${ARCH_AUR_USERS} ${aur_entry}"
-            fi
-
-            msg_info "Installing local update script & systemd autostart in VM ${vmid}"
-            deploy_guest_script_to_vm "${vmid}" || continue
-
-            read -rp "Do you want to reboot VM ${vmid} now to verify the QGA connection? [Y/N, default: Y]: " DO_VM_TEST
-            if [[ "${DO_VM_TEST:-Y}" =~ ^[JjYy]$ ]]; then
-                msg_info "Rebooting VM ${vmid} for verification test"
-                qm stop "$vmid" >/dev/null
-                qm start "$vmid" >/dev/null
-                test_ok=0
-                for _ in $(seq 1 20); do
-                    if qm agent "$vmid" ping >/dev/null 2>&1; then
-                        if qm guest exec "$vmid" -- /usr/bin/test -x /usr/local/bin/pve-vm-update.sh >/dev/null 2>&1; then
-                            test_ok=1
-                            break
-                        fi
-                    fi
-                    sleep 3
-                done
-                if [[ $test_ok -eq 1 ]]; then
-                    msg_ok "Verification successful: VM ${vmid} is reachable via QGA after reboot and ready!"
-                else
-                    msg_err "Verification failed: VM ${vmid} did not respond in time after reboot."
-                fi
             fi
         done
     fi

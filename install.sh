@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="261206_9"
+SCRIPT_VERSION="261208_1"
 REPO_SLUG="SlapJackNpNp/proxmox-autoupdate"
 REPO_RAW="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 INSTALL_DIR="/opt/proxmox-autoupdate"
@@ -1260,9 +1260,10 @@ if [[ "${CONFIG_COMPLETE}" == "true" ]]; then
             msg_info "Starting full interactive reconfiguration (existing values pre-filled as defaults)"
         fi
     else
-        read -rp "Keep and apply these existing settings? [Y/N, default: Y]: " KEEP_CFG
+        read -rp "Keep existing and continue configuring (e.g. missing AUR users for active VMs)? [Y/N, default: Y]: " KEEP_CFG
         if [[ "${KEEP_CFG:-Y}" =~ ^[JjYy]$ ]]; then
             USE_EXISTING_CONFIG="true"
+            msg_info "Keeping existing settings and checking active VMs for missing AUR user setup"
             UPDATED_AUR_MAP=""
             for vmid in ${INCLUDED_VMIDS:-}; do
                 existing_aur=""

@@ -13,6 +13,7 @@ CREATE_VZDUMP="${CREATE_VZDUMP:-false}"
 CREATE_SNAPSHOTS="${CREATE_SNAPSHOTS:-true}"
 BACKUP_STORAGE_ID="${BACKUP_STORAGE_ID:-}"
 VM_EXCLUDE_IDS="${VM_EXCLUDE_IDS:-}"
+EXCLUDED_VMIDS="${EXCLUDED_VMIDS:-}"
 VM_START_STOPPED="${VM_START_STOPPED:-false}"
 VM_BOOT_TIMEOUT="${VM_BOOT_TIMEOUT:-120}"
 VM_SHUTDOWN_GRACE="${VM_SHUTDOWN_GRACE:-10}"
@@ -37,7 +38,7 @@ except Exception:
 
 is_excluded() {
     local id="$1"
-    for ex in ${VM_EXCLUDE_IDS}; do
+    for ex in ${EXCLUDED_VMIDS:-} ${VM_EXCLUDE_IDS:-}; do
         [[ "${id}" == "${ex}" ]] && return 0
     done
     return 1
@@ -206,6 +207,6 @@ while read -r vmid vname; do
         log_msg "[VM ${vmid} - ${vname}] Shutting down temporarily started VM..."
         qm shutdown "${vmid}" >/dev/null 2>&1 || true
     fi
-done < <(qm list 2>/dev/null | awk 'NR>1 {print $1, $3}')
+done < <(qm list 2>/dev/null | awk 'NR>1 {print $1, $2}')
 
 log_msg "--- QEMU VM Updates Completed ---"

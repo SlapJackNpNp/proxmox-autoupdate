@@ -43,17 +43,23 @@ is_excluded() {
     return 1
 }
 
-get_aur_user_for_vm() {
+get_aur_config_for_vm() {
     local vmid="$1"
+    local user="" helper=""
     for entry in ${ARCH_AUR_USERS}; do
         local vid="${entry%%:*}"
         local rest="${entry#*:}"
         if [[ "${vid}" == "${vmid}" ]]; then
-            printf '%s\n' "${rest%%:*}"
-            return 0
+            if [[ "${rest}" == *:* ]]; then
+                user="${rest%%:*}"
+                helper="${rest#*:}"
+            else
+                user="${rest}"
+            fi
+            break
         fi
     done
-    printf '\n'
+    printf '%s|%s\n' "${user}" "${helper}"
 }
 
 sync_guest_script_if_needed() {
@@ -67,7 +73,7 @@ sync_guest_script_if_needed() {
     host_sha=$(sha256sum "${HOST_GUEST_SCRIPT}" | awk '{print $1}')
     guest_sha=$(qm guest exec "${vmid}" -- /bin/sh -c "sha256sum '${GUEST_SCRIPT_PATH}' 2>/dev/null | awk '{print \$1}'" 2>/dev/null | qga_out | tr -d '[:space:]')
 
-    if [[ "${host_sha}" == "${guest_sha}" ]]; then
+    if [[ -n "${host_sha}" && "${host_sha}" == "${guest_sha}" ]]; then
         return 0
     fi
 
@@ -151,8 +157,8 @@ while read -r vmid vname; do
     ' 2>/dev/null | qga_out | tr -d '[:space:]')
 
     IFS='|' read -r has_script script_v2 detected_helper <<< "${guest_diag}"
-    aur_user=$(get_aur_user_for_vm "${vmid}")
-    eff_helper="${ARCH_AUR_HELPER:-${detected_helper}}"
+    IFS='|' read -r aur_user vm_aur_helper <<< "$(get_aur_config_for_vm "${vmid}")"
+    eff_helper="${vm_aur_helper:-${ARCH_AUR_HELPER:-${detected_helper}}}"
 
     if [[ -n "${detected_helper}" ]] && { [[ "${script_v2}" != "yes" ]] || [[ -z "${aur_user}" ]]; }; then
         log_msg "WARNING: [VM ${vmid} - ${vname}] Arch-based guest with '${detected_helper}' detected, but script v2 or AUR user is missing."

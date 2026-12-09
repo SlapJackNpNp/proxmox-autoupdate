@@ -44,6 +44,29 @@ is_excluded() {
     return 1
 }
 
+check_vm_preconditions() {
+    local vmid="$1"
+    local vname="$2"
+    local cfg
+    cfg=$(qm config "${vmid}" 2>/dev/null || true)
+
+    if printf '%s\n' "${cfg}" | grep -qE "^lock:"; then
+        local lock_val
+        lock_val=$(printf '%s\n' "${cfg}" | awk -F': ' '/^lock:/ {print $2; exit}')
+        log_msg "ERROR: [VM ${vmid} - ${vname}] VM is locked (lock=${lock_val}). Hinweis: Lock pruefen ('qm config ${vmid}'), ggf. Snapshot bereinigen und 'qm unlock ${vmid}' ausfuehren."
+        return 1
+    fi
+
+    if command -v ha-manager >/dev/null 2>&1; then
+        if ha-manager status 2>/dev/null | grep -qE "service vm:${vmid} .*\berror\b"; then
+            log_msg "ERROR: [VM ${vmid} - ${vname}] HA service vm:${vmid} is in error state. Hinweis: Mit 'ha-manager set vm:${vmid} --state disabled' pruefen und bereinigen."
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
 get_aur_config_for_vm() {
     local vmid="$1"
     local user="" helper=""
@@ -96,6 +119,10 @@ while read -r vmid vname; do
 
     if is_excluded "${vmid}"; then
         log_msg "[VM ${vmid} - ${vname}] Excluded – skipping."
+        continue
+    fi
+
+    if ! check_vm_preconditions "${vmid}" "${vname}"; then
         continue
     fi
 

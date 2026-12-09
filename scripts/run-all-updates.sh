@@ -121,19 +121,22 @@ build_actionable_hints() {
     }
 
     if grep -q "AUR User fehlt" "${log_src}" 2>/dev/null; then
-        add_hint "AUR Updates fehlgeschlagen, da AUR User fehlt. Bitte install Skript neu installieren und User anlegen."
+        add_hint "AUR Updates fehlgeschlagen, da AUR User fehlt. Bitte install.sh ausfuehren und User anlegen."
     fi
     if grep -q "AUR Updates fehlgeschlagen (Helper=" "${log_src}" 2>/dev/null; then
         add_hint "AUR-Update im Gast fehlgeschlagen: Bitte AUR-Benutzer, Helper (paru/yay) sowie NOPASSWD-sudoers-Regel im Gast pruefen."
     fi
     if grep -q "rc=unknown" "${log_src}" 2>/dev/null; then
-        add_hint "Guest OS update lieferte rc=unknown: Bitte pve-vm-update.sh (Version 2 mit --worker) auf Host und Gast synchronisieren und systemctl status pve-autoupdate.service im Gast pruefen."
+        add_hint "Hinweis: Moegliche Skript-/Strukturaenderung bei VM-Updates (v2 mit --worker). Bitte pve-vm-update.sh / update-vms.sh aktualisieren oder install.sh erneut ausfuehren (und systemctl status pve-autoupdate.service im Gast pruefen)."
+    fi
+    if grep -q "script v2 is missing" "${log_src}" 2>/dev/null; then
+        add_hint "Hinweis: Neue Skriptversion (v2) erforderlich – auf dem Gast fehlt die aktuelle pve-vm-update.sh. Bitte Skripte auf Host/Gast aktualisieren oder install.sh erneut ausfuehren."
     fi
     if grep -qiE "QEMU Guest Agent not reachable|QEMU Guest Agent did not respond" "${log_src}" 2>/dev/null; then
         add_hint "QEMU Guest Agent nicht erreichbar: Bitte qemu-guest-agent im Gast installieren/starten, 'agent: 1' in der VM aktivieren und die VM ggf. neu starten."
     fi
     if grep -q "missing in guest" "${log_src}" 2>/dev/null; then
-        add_hint "Gast-Skript /usr/local/bin/pve-vm-update.sh fehlt im Gast: Bitte install.sh auf dem Host ausfuehren oder den Gast-Sync pruefen."
+        add_hint "Gast-Skript /usr/local/bin/pve-vm-update.sh fehlt im Gast: Bitte install.sh auf dem Proxmox-Host ausfuehren oder den Gast-Sync pruefen."
     fi
     if grep -qiE "Insufficient free disk space" "${log_src}" 2>/dev/null; then
         add_hint "Zu wenig freier Speicherplatz auf /: Bitte Speicher freigeben oder MIN_FREE_DISK_MB in config.env anpassen."

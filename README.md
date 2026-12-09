@@ -109,6 +109,7 @@ flowchart TD
 - **VM & Appliance Handling:** Parses VM names from column 2 of `qm list`, honors `EXCLUDED_VMIDS` (as well as `VM_EXCLUDE_IDS`), skips appliances (TrueNAS, Home Assistant OS), auto-enables QEMU Guest Agent (`agent: 1` + systemd restart override), supports `AUTO_START_STOPPED_VMS`, and waits via `VM_BOOT_GRACE_SEC` / `VM_BOOT_TIMEOUT`.
 - **SHA-256 / Base64 Guest Sync & Worker Execution:** `update-vms.sh` compares `/opt/proxmox-autoupdate/pve-vm-update.sh` against `/usr/local/bin/pve-vm-update.sh` via SHA-256 and syncs updates over QGA using base64; `pve-vm-update.sh` (`v2`) re-invokes via `--worker` inside `systemd-run` and records exit codes in `/tmp/pve-vm-update.rc`.
 - **Backups, Cleanup & Actionable Email Hints:** Silent `vzdump` backups (success mails suppressed) or auto-pruned local snapshots, post-update cache/journal/Docker cleanup, and automatic troubleshooting hints appended to error/warning email reports.
+- **Pre-Update VM & APT Checks:** Detects active VM config locks (`lock:`) and Proxmox HA `error` states early before starting or updating VMs, and retries transient APT/dpkg lock contention on the host.
 
 ---
 
@@ -195,3 +196,4 @@ UPDATE_VMS="true"                     # Update QEMU VMs via QEMU Guest Agent
 - **`Guest OS update failed (rc=unknown)`:** Verify `pve-vm-update.sh` (`v2` with `--worker`) is synced to `/usr/local/bin/pve-vm-update.sh` inside the guest, and inspect `systemctl status pve-autoupdate.service` as well as `/tmp/pve-vm-update.log` and `/tmp/pve-vm-update.rc`.
 - **Guest Agent missing inside VM:** Install `qemu-guest-agent` (`apt install -y qemu-guest-agent`, `pacman -S --needed qemu-guest-agent`, or `dnf install -y qemu-guest-agent`), enable it (`systemctl enable --now qemu-guest-agent`), and power-cycle the VM (`qm stop` + `qm start`).
 - **Overlap lock:** `run-all-updates.sh` uses `/var/run/proxmox-autoupdate.lock` (`flock`) to prevent parallel runs.
+- **VM locked or HA error state:** Check `qm config <VMID>` and `ha-manager status`. Once no backup or snapshot task is running, clear HA error state (`ha-manager set vm:<VMID> --state disabled`), clean up any stuck snapshot, run `qm unlock <VMID>`, and set the desired HA state again.

@@ -105,9 +105,14 @@ elif [[ -f "${LOG_FILE}" ]]; then
 fi
 
 RUN_LOG=$(mktemp /tmp/pve-update-run.XXXXXX)
-trap 'rm -f "${RUN_LOG}"' EXIT
+FILTERED_LOG=$(mktemp /tmp/pve-update-filtered.XXXXXX)
+trap 'rm -f "${RUN_LOG}" "${FILTERED_LOG}"' EXIT
 
 HAS_ERROR=0
+
+filter_report_noise() {
+    grep -vE '^dpkg: warning: unable to delete old directory .*: Directory not empty$' || true
+}
 
 build_actionable_hints() {
     local log_src="$1"
@@ -137,6 +142,15 @@ build_actionable_hints() {
     fi
     if grep -q "missing in guest" "${log_src}" 2>/dev/null; then
         add_hint "Gast-Skript /usr/local/bin/pve-vm-update.sh fehlt im Gast: Bitte install.sh auf dem Proxmox-Host ausfuehren oder den Gast-Sync pruefen."
+    fi
+    if grep -q "VM is locked" "${log_src}" 2>/dev/null; then
+        add_hint "VM-Lock erkannt: Pruefen ob Backup/Snapshot laeuft, ggf. Snapshot bereinigen und 'qm unlock <VMID>' ausfuehren."
+    fi
+    if grep -q "HA service vm:" "${log_src}" 2>/dev/null; then
+        add_hint "HA-Fehlerzustand bei VM erkannt: Mit 'ha-manager status' und 'ha-manager set vm:<VMID> --state disabled' pruefen und bereinigen."
+    fi
+    if grep -qiE "apt/dpkg lock|dpkg frontend lock|Could not get lock" "${log_src}" 2>/dev/null; then
+        add_hint "APT-/dpkg-Sperre erkannt: Laufende apt/dpkg-Prozesse pruefen (keine Lock-Dateien blind loeschen)."
     fi
     if grep -qiE "Insufficient free disk space" "${log_src}" 2>/dev/null; then
         add_hint "Zu wenig freier Speicherplatz auf /: Bitte Speicher freigeben oder MIN_FREE_DISK_MB in config.env anpassen."
@@ -172,13 +186,13 @@ send_notification_email() {
     if [[ "${status_flag}" -eq 1 ]]; then
         subject_tag="ERROR / WARNING"
         body_intro="An error or warning occurred during the automated update run."
-        hints_block=$(build_actionable_hints "${RUN_LOG}")
-        log_excerpt=$(grep -E -C 2 "[Ww][Aa][Rr][Nn][Uu][Nn][Gg]:|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]:|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Ii][Ll][Ee][Dd]|^E: |dpkg: error|pacman: error|Hinweis:" "${RUN_LOG}" | tail -n 80 || true)
+        hints_block=$(build_actionable_hints "${FILTERED_LOG}")
+        log_excerpt=$(grep -E -C 2 "[Ww][Aa][Rr][Nn][Uu][Nn][Gg]:|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]:|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Ii][Ll][Ee][Dd]|^E: |dpkg: error|pacman: error|Hinweis:" "${FILTERED_LOG}" | tail -n 80 || true)
     else
         subject_tag="OK"
         body_intro="All scheduled Proxmox host, LXC container, application, and VM updates completed successfully without errors."
         hints_block=""
-        log_excerpt=$(cat "${RUN_LOG}")
+        log_excerpt=$(cat "${FILTERED_LOG}")
     fi
 
     {
@@ -260,7 +274,9 @@ send_notification_email() {
     echo "====================================================================="
 } 2>&1 | tee -a "${LOG_FILE}" "${RUN_LOG}"
 
-if grep -E "[Ww][Aa][Rr][Nn][Uu][Nn][Gg]:|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]:|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Ii][Ll][Ee][Dd]|^E: |dpkg: error|pacman: error" "${RUN_LOG}"; then
+filter_report_noise < "${RUN_LOG}" > "${FILTERED_LOG}"
+
+if grep -qE "[Ww][Aa][Rr][Nn][Uu][Nn][Gg]:|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]:|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Ii][Ll][Ee][Dd]|^E: |dpkg: error|pacman: error" "${FILTERED_LOG}"; then
     HAS_ERROR=1
 fi
 
